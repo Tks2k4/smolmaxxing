@@ -256,7 +256,7 @@
   function addMsg(who, text) {
     const d = document.createElement('div');
     d.className = 'msg ' + who;
-    d.innerHTML = `<div class="who">${who === 'user' ? 'you' : 'model'}</div><div class="body"></div>`;
+    d.innerHTML = `<div class="who">${who === 'user' ? 'you' : 'model'}</div><div class="body" dir="auto"></div>`;
     d.querySelector('.body').textContent = text || '';
     if (chat.querySelector('.hint')) chat.innerHTML = '';
     chat.appendChild(d);
