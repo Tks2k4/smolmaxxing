@@ -23,7 +23,7 @@ spec = importlib.util.spec_from_file_location("gguf_info", os.path.join(HERE, "g
 gguf_info = importlib.util.module_from_spec(spec); spec.loader.exec_module(gguf_info)
 
 # Qwen3.5 pre-tokenizer (llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35), with \p{L}\p{M} ~ [^\W\d_] and \p{N} ~ \d
-L = r"[^\W\d_]"
+L = r"(?:[^\W\d_]|[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u08d3-\u08ff])"
 PRE = re.compile(
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
     r"|(?:[^\r\n\w]|_)?" + L + r"+"
