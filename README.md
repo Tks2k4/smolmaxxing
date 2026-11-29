@@ -4,7 +4,7 @@
 
 <p align="center"><a href="https://hackergit.org/r/hyperionaidev/smolmaxxing"><img src="https://hackergit.org/badge/hyperionaidev/smolmaxxing.svg?style=rank" alt="Hacker News rank via HackerGit" width="250" height="55"></a></p>
 
-<p align="center">🎉 <b>Over 5,000 downloads on <a href="https://huggingface.co/hyperionaidev">Hugging Face</a></b> 🎉<br>
+<p align="center">🎉 <b>Over 7,000 downloads on <a href="https://huggingface.co/hyperionaidev">Hugging Face</a></b> 🎉<br>
 <sub>📰 Featured in <a href="https://tproger.ru/news/proekt-smolmaxxing-zapustil-model-na-80-mlrd-parametrov-na-tele">Tproger</a>, <a href="https://gigazine.net/news/20261113-smolmaxxing/">GIGAZINE</a> and <a href="https://www.techno-edge.net/article/2026/11/23/5790.html">TechnoEdge</a></sub></p>
 
 **Run the biggest language model you can on the smallest hardware you own.**
