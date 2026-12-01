@@ -325,10 +325,10 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
     auto s0 = eng.stats();
     int generated = 1, n_steps = 0, n_spec_steps = 0, n_drafted = 0, n_accepted = 0;
     while (generated < n_dec) {
-        // 0-ms suffix match in history (try n = 4, 3, 2)
+        // 0-ms suffix match in history (require n >= 3 to avoid wasteful speculative misses on spurious bigrams)
         std::vector<int32_t> draft;
         const int H = (int) hist.size();
-        for (int n = 4; n >= 2 && draft.empty(); --n) {
+        for (int n = 4; n >= 3 && draft.empty(); --n) {
             if (H <= n) continue;
             for (int i = H - n - 1; i >= 0; --i) {
                 bool ok = true;

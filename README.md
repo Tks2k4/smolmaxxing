@@ -80,14 +80,14 @@ Biggest: the same 35B MoE, from the phone GGUF (no log yet)<br><br>
 <td valign="top" width="33%">
 <b>💻 MacBook Pro (M1, 2020)</b><br>
 <sub>Apple M1, 8-core CPU + 8-core GPU (68.25 GB/s)<br>8 GB unified RAM · macOS, custom Metal engine</sub><br><br>
-Decode: Inkling-2-Mini (26.4B) at <b>19.4–20.3 tok/s</b><br>
-Prefill: <b>108.9 tok/s</b> (1280 tok), SSD-streamed experts<br><br>
+Decode: Inkling-2-Mini (26.4B) at <b>16.2–22.2 tok/s</b><br>
+Prefill: <b>111.5–139.0 tok/s</b> (1280 tok), SSD-streamed experts<br><br>
 <a href="inkling-metal/README.md">Full results →</a>
 </td>
 </tr>
 </table>
 
-The TV box and the iPad run 8B and 16B mixture-of-experts models on about 1 GB of RAM, and the phone runs 35B and 80B ones with about 3 GB free. They all keep only part of each model in memory and read the rest from flash as it's needed. The BuzzTV box, measured by a contributor, is the first 32-bit device: the same cores as the Xiaomi box, but a 32-bit Android that rules out the arm64-only kernels. The Kindle runs a chatbot and a coding assistant on one 32-bit Cortex-A9 with 512 MB of RAM. The Realme 5 Pro, also measured by a contributor, is the first device without the dot-product extension: its A76-class cores carry fp16 but not dotprod, so it runs the plain-NEON build and its numbers show what that costs. Two more contributors ran the phone's 35B mixture-of-experts on their own phones: a Galaxy S24 Ultra on a Snapdragon 8 Gen 3 at 12-16 tok/s, the fastest 35B run here ([drqebas-crypto](https://github.com/drqebas-crypto)), and an Infinix GT 20 Pro at 3.1 tok/s ([kouunbliss319](https://github.com/kouunbliss319)). Device #9, an 8 GB Apple M1 MacBook Pro, runs Thinking Machines Lab's 26.4B looped MoE (`Inkling-2-Mini`) in a standalone Objective-C++/Metal engine ([`inkling-metal/`](inkling-metal/README.md)) at **19.4–20.3 tok/s decode** and **108.9 tok/s prefill** (up to 139.0 tok/s) with experts streamed from SSD.
+The TV box and the iPad run 8B and 16B mixture-of-experts models on about 1 GB of RAM, and the phone runs 35B and 80B ones with about 3 GB free. They all keep only part of each model in memory and read the rest from flash as it's needed. The BuzzTV box, measured by a contributor, is the first 32-bit device: the same cores as the Xiaomi box, but a 32-bit Android that rules out the arm64-only kernels. The Kindle runs a chatbot and a coding assistant on one 32-bit Cortex-A9 with 512 MB of RAM. The Realme 5 Pro, also measured by a contributor, is the first device without the dot-product extension: its A76-class cores carry fp16 but not dotprod, so it runs the plain-NEON build and its numbers show what that costs. Two more contributors ran the phone's 35B mixture-of-experts on their own phones: a Galaxy S24 Ultra on a Snapdragon 8 Gen 3 at 12-16 tok/s, the fastest 35B run here ([drqebas-crypto](https://github.com/drqebas-crypto)), and an Infinix GT 20 Pro at 3.1 tok/s ([kouunbliss319](https://github.com/kouunbliss319)). Device #9, an 8 GB Apple M1 MacBook Pro, runs Thinking Machines Lab's 26.4B looped MoE (`Inkling-2-Mini`) in a standalone Objective-C++/Metal engine ([`inkling-metal/`](inkling-metal/README.md)) at **16.2–22.2 tok/s decode** and **111.5–139.0 tok/s prefill** with experts streamed from SSD.
 
 The chart below compares the two 1 GB devices size class by size class; the phone plays in a bigger league, and its results are in [docs/phone.md](docs/phone.md).
 
@@ -120,7 +120,7 @@ The quickest start is a ready-made model file from Hugging Face. The TV box and 
 - **Jailbroken iPad on iOS 12:** [ipad-air/README.md](ipad-air/README.md#run-it)
 - **Android phone with 8 GB of RAM:** [Qwen3.6-35B-A3B](https://huggingface.co/hyperionaidev/Qwen3.6-35B-A3B-phone-GGUF) (12.3 GB) and [Qwen3-Next-80B-A3B](https://huggingface.co/hyperionaidev/Qwen3-Next-80B-A3B-phone-GGUF) (27.6 GB, two files), set up as in [docs/phone.md](docs/phone.md#running-it).
 - **ARM device without the dot-product extension** (`asimddp` missing from `/proc/cpuinfo`): [docs/realme-5pro.md](docs/realme-5pro.md)
-- **8 GB Apple M1 Mac (custom Metal MoE engine):** [inkling-metal/README.md](inkling-metal/README.md) — Inkling-2-Mini (26.4B looped MoE) at 19.4–20.3 tok/s decode and 108.9 tok/s prefill
+- **8 GB Apple M1 Mac (custom Metal MoE engine):** [inkling-metal/README.md](inkling-metal/README.md) — Inkling-2-Mini (26.4B looped MoE) at 16.2–22.2 tok/s decode and 111.5–139.0 tok/s prefill
 - **All model files and how to rebuild them:** [docs/models.md](docs/models.md)
 
 ## Read more
@@ -133,7 +133,7 @@ The quickest start is a ready-made model file from Hugging Face. The TV box and 
 | [docs/buzztv-xr4500.md](docs/buzztv-xr4500.md) | device #4: a 32-bit Android TV box, submitted by a contributor |
 | [docs/kindle.md](docs/kindle.md) | device #5: a jailbroken Kindle Paperwhite 3 on one Cortex-A9, and an fp16 fix for llama.cpp on older 32-bit Arm |
 | [docs/realme-5pro.md](docs/realme-5pro.md) | device #6: an Android phone whose A76-class cores lack the dot-product extension, and what that costs |
-| [inkling-metal/README.md](inkling-metal/README.md) | device #9: custom Objective-C++/Metal engine running Inkling-2-Mini (26.4B looped MoE) at 19.4–20.3 tok/s decode & 108.9 tok/s prefill on an 8 GB M1 |
+| [inkling-metal/README.md](inkling-metal/README.md) | device #9: custom Objective-C++/Metal engine running Inkling-2-Mini (26.4B looped MoE) at 16.2–22.2 tok/s decode & 111.5–139.0 tok/s prefill on an 8 GB M1 |
 | [docs/how-it-works.md](docs/how-it-works.md) | the kernels, memory tricks, expert pager and streaming engine |
 | [docs/models.md](docs/models.md) | downloads for all three devices, rebuild targets and checksums |
 | [docs/lessons.md](docs/lessons.md) | what we learned, including what didn't work |

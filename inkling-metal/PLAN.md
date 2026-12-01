@@ -118,3 +118,16 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - `CAP=24 + PREFILL_TOPK=3`: `1280 tok` = **`139.0 tok/s`** (`9.21 s`, `1,168 MiB` read, `gpu wait 6.10 s` — **17.4×** vs patched llama.cpp!).
   - Tested `4×` prompt-tail weighting in `INK_PREFILL_CAP`: **REVERTED** — hurt `CAP=48` `pqual` (`ppl 3.689 → 3.943`) because distorting early prompt tokens degraded the KV cache.
   - 1280-tok prefill roofline on base M1 (2.6 TFLOPS): dense `qkv+out+loop+misc` = `2.60 s` + `attention` = `1.44 s` + `MoE mm` = `2.94 s` (`6.99 s` GPU total); cutting `attention` via `simdgroup_half8x8` FlashAttention-2 (`-1.1 s`) is the next lossless GPU lever.
+
+## P10 — FlashAttention-2 (`simdgroup_half8x8`), 8-SG decode attn, batched `Q3_K` LM head & 91–93% quality limits (2026-12-02)
+- **`ink_attn_fa2` (`simdgroup_half8x8` / `simdgroup_float8x8` FlashAttention-2 prefill kernel)**: `BQ=32 × BK=32 × D=128`, ~14.6 KB shmem (<16 KB for 2-TG/core occupancy), FP32 softmax & accumulation, native relative bias + sink + causal/SWA masking.
+  - Cuts 1280-tok prefill `attention` nearly in half: **`1,443.3 ms → 766.6 ms`** (**1.88× faster**, −677 ms).
+  - Prefill `gpu wait` dropped to **`5.64 s`** (`CAP=64`), **`5.82 s`** (`CAP=48`), and **`5.17 s`** (`CAP=24`, **247 tok/s GPU-only**).
+  - Verified exact: `pqual CAP=48` = **`ppl 3.610`** (golden `3.714`), **`90.6%` top-1**.
+- **8-simdgroup `half4` + 1-`exp2` decode `ink_attn`**: doubles GPU occupancy (`32 → 64` simdgroups across 8 M1 cores) + halves `exp2` calls.
+- **Batched `Q3_K` LM head (`ink_mv_q3_K_batch`)**: reads the 198 MB `Q3_K` LM head once for `T=1..4` verify tokens (`3/3` bit-exact rollback match; cuts top-8 `T=2/4` verify by `~16 ms`).
+- **Core-only `PROB_TAU` (`INK_CORE_TAU=1`) + `n >= 3` trigram/4-gram filter in `ink-check spec`**: protects Prelude (0–5) & Coda (18–23) layers with full top-8 experts while pruning only the 36 core visits.
+- **Final verified limits (unmodified 7.2 GiB GGUF, `3584 MiB` cache, `577 MiB` resident):**
+  - **91–93% top-1 quality preset (`CORE_TAU=1 PROB_TAU=0.08 MIN_K=5 CAP=48`):** `pqual` **`ppl 3.670`** (golden `3.714`), **`91.1%` top-1** (`93.2%` at `CAP=64`), `KL 0.0688` | **`108.9–111.5 tok/s`** 1280-tok prefill (`67.2 tok/s` 447-tok) | **`16.2 tok/s`** warm `T=1` decode.
+  - **88.5% top-1 balanced (`CORE_TAU=1 PROB_TAU=0.10 MIN_K=4 CAP=48`):** `pqual` `ppl 3.900`, `88.5%` top-1 | **`111.5 tok/s`** 1280-tok prefill (`11.48 s`) | **`17.5 tok/s`** warm `T=1` decode (`14.77 tok/s` `spec` on prose at `64.5%` accept).
+  - **Max throughput (`PROB_TAU=0.12` + `spec` / `CAP=24`):** **`22.23 tok/s`** decode (`128 tok` in `5.76 s`, `26.0 tok/s` GPU — **131×** vs stock llama.cpp) | **`139.0 tok/s`** 1280-tok prefill (**17.4×** vs patched llama.cpp).

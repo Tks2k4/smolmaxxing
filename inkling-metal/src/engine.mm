@@ -348,6 +348,16 @@ struct Engine::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             return;
         }
+        if (t == GGML_TYPE_Q3_K && T <= 4) {
+            struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
+            [enc setComputePipelineState:pipe("ink_mv_q3_K_batch")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:wb offset:woff atIndex:1];
+            [enc setBuffer:xb offset:xoff atIndex:2];
+            [enc setBuffer:yb offset:yoff atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((ne01 + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            return;
+        }
         MV p = mv_params(t, ne00);
         struct {
             int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02, nb03;
@@ -1079,6 +1089,7 @@ struct Engine::Impl {
     int   min_k    = getenv("INK_MIN_K")    ? atoi(getenv("INK_MIN_K")) : 4;
     int   prefill_cap = getenv("INK_PREFILL_CAP") ? std::max(N_USED, std::min(N_EXPERT, atoi(getenv("INK_PREFILL_CAP")))) : N_EXPERT;
     int   prefill_topk = getenv("INK_PREFILL_TOPK") ? std::max(1, std::min(N_USED, atoi(getenv("INK_PREFILL_TOPK")))) : 0;
+    bool  core_tau = getenv("INK_CORE_TAU") && atoi(getenv("INK_CORE_TAU")) != 0;
     bool fused_moe = !getenv("INK_FUSED_MOE") || atoi(getenv("INK_FUSED_MOE")) != 0;
     bool fused_dn = getenv("INK_FUSED_DN") && atoi(getenv("INK_FUSED_DN")) != 0;
     bool gpu_route = getenv("INK_GPU_ROUTE") && atoi(getenv("INK_GPU_ROUTE")) != 0;
@@ -1222,7 +1233,18 @@ struct Engine::Impl {
                 {N_HEAD, N_HEAD_KV, HEAD_DIM, N_REL, pos0, last, swa ? std::min(last + 1, ring) : last + 1, rg,
                  swa ? N_SWA : 0, l.extent, 1.0f / sqrtf((float) HEAD_DIM)};
         tag("attention");
-            if (T >= 16) {
+            const bool use_fa2 = (T >= 32) && (!getenv("INK_FA2") || atoi(getenv("INK_FA2")) != 0);
+            if (use_fa2) {
+                const int32_t T32 = T;
+                [enc setComputePipelineState:pipe("ink_attn_fa2")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_q offset:0 atIndex:1];
+                [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
+                [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
+                [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
+                [enc setBytes:&T32 length:sizeof(T32) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            } else if (T >= 16) {
                 const int32_t T32 = T;
                 [enc setComputePipelineState:pipe("ink_attn_prefill")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
@@ -1239,7 +1261,7 @@ struct Engine::Impl {
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
                 [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
                 [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
         }
         bar();
@@ -1394,7 +1416,8 @@ struct Engine::Impl {
         const Group & gr = groups[e.group];
         const size_t off = (size_t) il * N_USED * 4;
         {
-            struct { int32_t ip, topk, n_used; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, cache_prior, w_scale, prob_tau, min_k};
+            const float eff_tau = (core_tau && (ip < CORE_START || ip >= CORE_END)) ? 0.0f : prob_tau;
+            struct { int32_t ip, topk, n_used; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, cache_prior, w_scale, eff_tau, min_k};
             [enc setComputePipelineState:pipe("ink_gpu_route")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_router offset:0 atIndex:1];
@@ -1456,7 +1479,8 @@ struct Engine::Impl {
         const size_t c_off = (size_t) il * 4;
         const size_t t_off = (size_t) il * 8 * N_USED * 4;
         {
-            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, T, cache_prior, w_scale, prob_tau, min_k};
+            const float eff_tau = (core_tau && (ip < CORE_START || ip >= CORE_END)) ? 0.0f : prob_tau;
+            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, T, cache_prior, w_scale, eff_tau, min_k};
             [enc setComputePipelineState:pipe("ink_gpu_route_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_router offset:0 atIndex:1];
