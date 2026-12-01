@@ -113,3 +113,8 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - `CAP=48 + PREFILL_TOPK=4`: `1280 tok` = **`108.1 tok/s`** (`11.84 s`, `gpu wait 6.31 s`), `pqual` = `ppl 3.960`, `86.4%` top-1.
   - `CAP=48 + PREFILL_TOPK=3`: `1280 tok` = **`111.9 tok/s`** (`11.44 s`, `gpu wait 5.98 s`), `pqual` = `ppl 4.182`, `85.9%` top-1.
   - `CAP=48 + PROB_TAU=0.12` remains the best quality-preserving prefill sweet spot (`108.9 tok/s`, `ppl 3.689`, `91.1%` top-1).
+- **P9b — `CAP=24 + PREFILL_TOPK=3`, `ATTN_Q4K` quality, and 1-`exp2` `half4` attention**:
+  - `INK_ATTN_Q4K=1` (`Q4_K` superblock attention) improves decode quality (`ppl 3.379` vs `3.414` for `Q4_0`) at the exact same `577.0 MiB` resident RAM.
+  - `CAP=24 + PREFILL_TOPK=3`: `1280 tok` = **`139.0 tok/s`** (`9.21 s`, `1,168 MiB` read, `gpu wait 6.10 s` — **17.4×** vs patched llama.cpp!).
+  - Tested `4×` prompt-tail weighting in `INK_PREFILL_CAP`: **REVERTED** — hurt `CAP=48` `pqual` (`ppl 3.689 → 3.943`) because distorting early prompt tokens degraded the KV cache.
+  - 1280-tok prefill roofline on base M1 (2.6 TFLOPS): dense `qkv+out+loop+misc` = `2.60 s` + `attention` = `1.44 s` + `MoE mm` = `2.94 s` (`6.99 s` GPU total); cutting `attention` via `simdgroup_half8x8` FlashAttention-2 (`-1.1 s`) is the next lossless GPU lever.

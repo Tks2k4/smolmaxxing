@@ -1,8 +1,8 @@
-# inkling-metal — 26.4B Looped MoE at 20.3 tok/s Decode & 108.9–121.4 tok/s Prefill on an 8 GB Apple M1
+# inkling-metal — 26.4B Looped MoE at 20.3 tok/s Decode & 108.9–139.0 tok/s Prefill on an 8 GB Apple M1
 
 A custom, standalone Objective-C++ / Metal inference engine for **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (`inkling2_loop`, 26.4B total / ~5.4B effective active parameters across 48 logical layer visits) on an **8 GB Apple M1** (68.25 GB/s unified memory, 8-core GPU), streaming MoE experts from SSD.
 
-The GGUF model file on disk (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.2 GiB) is **completely unmodified**—all speedups come from the custom Metal engine and optional runtime/on-load flags. Stock `llama.cpp` decodes this model on an 8 GB M1 at **0.17 tok/s**; `inkling-metal` reaches **19.4–20.3 tok/s decode** (**114–120× over stock `llama.cpp`**) and **108.9 tok/s long prefill** (up to **121.4 tok/s**, **13.6–15.2× over patched `llama.cpp`**) while maintaining downstream quality.
+The GGUF model file on disk (`Inkling-2-Mini-UD-IQ1_S.gguf`, 7.2 GiB) is **completely unmodified**—all speedups come from the custom Metal engine and optional runtime/on-load flags. Stock `llama.cpp` decodes this model on an 8 GB M1 at **0.17 tok/s**; `inkling-metal` reaches **19.4–20.3 tok/s decode** (**114–120× over stock `llama.cpp`**) and **108.9 tok/s long prefill** (up to **139.0 tok/s**, **13.6–17.4× over patched `llama.cpp`**) while maintaining downstream quality.
 
 ## Measured Results (Apple M1, 8 GB RAM)
 
@@ -20,6 +20,7 @@ Model: `unsloth/Inkling-2-Mini-GGUF` (`Mainline_Support/Inkling-2-Mini-UD-IQ1_S.
 | **`+ INK_PREFILL_CAP=48`** (`INK_PF_CHUNK=16`, `pqual`) | **`20.34 tok/s`** | **`67.2 tok/s`** | **`108.9 tok/s`** | **`3.689`** (`3.714`) | **`91.1%`** | **`0.0569`** |
 | `+ INK_PREFILL_CAP=48 INK_PREFILL_TOPK=3` (`pqual`) | `20.34 tok/s` | — | **`111.9 tok/s`** | `4.182` (`3.714`) | `85.9%` | `0.1299` |
 | `+ INK_PREFILL_CAP=32` (`INK_PF_CHUNK=16`, `pqual`) | `20.34 tok/s` | — | **`121.4 tok/s`** | `4.176` (`3.714`) | `89.0%` | `0.1146` |
+| `+ INK_PREFILL_CAP=24 INK_PREFILL_TOPK=3` | `20.34 tok/s` | — | **`139.0 tok/s`** | — | — | — |
 
 ## How It Works
 

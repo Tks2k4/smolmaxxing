@@ -413,9 +413,9 @@ kernel void ink_attn_prefill(
     const float LOG2E = 1.4426950408889634f;
     const float sc2 = a.scale * LOG2E;
 
-    const float4 q0 = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 0) * a.head_dim) + tiisg);
-    const float4 q1 = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 1) * a.head_dim) + tiisg);
-    const float4 q2 = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 2) * a.head_dim) + tiisg);
+    const half4 hq0 = half4(*((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 0) * a.head_dim) + tiisg) * sc2);
+    const half4 hq1 = half4(*((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 1) * a.head_dim) + tiisg) * sc2);
+    const half4 hq2 = half4(*((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 2) * a.head_dim) + tiisg) * sc2);
     const float rr0 = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h0 + 0) * a.n_rel + tiisg] * LOG2E : 0.0f;
     const float rr1 = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h0 + 1) * a.n_rel + tiisg] * LOG2E : 0.0f;
     const float rr2 = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h0 + 2) * a.n_rel + tiisg] * LOG2E : 0.0f;
@@ -440,27 +440,39 @@ kernel void ink_attn_prefill(
         const int d = p - pj;
         if (!linear && (pj < 0 || d < 0 || (a.window > 0 && d >= a.window))) continue;
 
-        const float4 k = float4(*((device const half4 *)(kc_g + (int64_t) j * kvw) + tiisg));
-        const float4 v = float4(*((device const half4 *)(vc_g + (int64_t) j * kvw) + tiisg));
-        const float rb = (d < a.extent && tiisg < a.n_rel) ? relb[tiisg + a.n_rel * d] : 0.0f;
+        const half4  hk = *((device const half4 *)(kc_g + (int64_t) j * kvw) + tiisg);
+        const float4 v  = float4(*((device const half4 *)(vc_g + (int64_t) j * kvw) + tiisg));
+        const float  rb = (d < a.extent && tiisg < a.n_rel) ? relb[tiisg + a.n_rel * d] : 0.0f;
 
         {
-            const float l = simd_sum(dot(q0, k) * sc2 + rb * rr0) - sk0;
-            const float mn = max(m0, l);
-            const float cprev = exp2(m0 - mn), cj = exp2(l - mn);
-            acc0 = acc0 * cprev + v * cj; s0 = s0 * cprev + cj; m0 = mn;
+            const float l = simd_sum(float(dot(hq0, hk)) + rb * rr0) - sk0;
+            if (l > m0) {
+                const float cprev = exp2(m0 - l);
+                acc0 = acc0 * cprev + v; s0 = s0 * cprev + 1.0f; m0 = l;
+            } else {
+                const float cj = exp2(l - m0);
+                acc0 += v * cj; s0 += cj;
+            }
         }
         {
-            const float l = simd_sum(dot(q1, k) * sc2 + rb * rr1) - sk1;
-            const float mn = max(m1, l);
-            const float cprev = exp2(m1 - mn), cj = exp2(l - mn);
-            acc1 = acc1 * cprev + v * cj; s1 = s1 * cprev + cj; m1 = mn;
+            const float l = simd_sum(float(dot(hq1, hk)) + rb * rr1) - sk1;
+            if (l > m1) {
+                const float cprev = exp2(m1 - l);
+                acc1 = acc1 * cprev + v; s1 = s1 * cprev + 1.0f; m1 = l;
+            } else {
+                const float cj = exp2(l - m1);
+                acc1 += v * cj; s1 += cj;
+            }
         }
         {
-            const float l = simd_sum(dot(q2, k) * sc2 + rb * rr2) - sk2;
-            const float mn = max(m2, l);
-            const float cprev = exp2(m2 - mn), cj = exp2(l - mn);
-            acc2 = acc2 * cprev + v * cj; s2 = s2 * cprev + cj; m2 = mn;
+            const float l = simd_sum(float(dot(hq2, hk)) + rb * rr2) - sk2;
+            if (l > m2) {
+                const float cprev = exp2(m2 - l);
+                acc2 = acc2 * cprev + v; s2 = s2 * cprev + 1.0f; m2 = l;
+            } else {
+                const float cj = exp2(l - m2);
+                acc2 += v * cj; s2 += cj;
+            }
         }
     }
 
