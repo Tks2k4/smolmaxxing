@@ -99,3 +99,10 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - `CAP=64`: `1280 tok` = **`87.8 tok/s`** (`14.58 s`, `3,097 MiB` read), `447 tok` = **`49.6 tok/s`**; `pqual` = **`ppl 3.675`**, **`93.2%`** top-1, **`KL 0.0555`** (2.6× lower KL than uncapped — prefill warms every core layer's top-64 experts in RAM so decode starts at 91% hit rate!).
   - **`CAP=48`**: `1280 tok` = **`100.3 tok/s`** (`12.76 s`, `2,333 MiB` read — **12.5×** vs patched llama.cpp!), `447 tok` = **`63.5 tok/s`** (`7.03 s`); `pqual` = **`ppl 3.689`**, **`91.1%`** top-1, **`KL 0.0569`**.
   - `CAP=32`: `1280 tok` = **`116.3 tok/s`** (`11.00 s`, `1,557 MiB` read); `pqual` = `ppl 4.176`, `89.0%` top-1, `KL 0.1146`.
+
+## P8 — intra-layer chunked SSD ↔ GPU prefill pipelining (2026-12-02)
+- **Intra-layer chunked pipelining (`INK_PF_CHUNK=16`, `commit_async()`)**: splits uncached prefill layers (`>= 24` misses) into 16-expert chunks and commits each chunk's `mm(gu) + situ + mm(dn)` asynchronously while `IOPool` reads the next chunk from SSD into disjoint slots (`layer_pins`). Also eliminates 2/3 redundant `b_in` copies on Pass-0 SWA layers (~640 MB less DRAM traffic).
+- **Measured pipelined prefill (`3584 MiB`, `ATTN_Q4 + LM_Q3 + PROB_TAU=0.12`)**:
+  - `CAP=64`: `1280 tok` = **`94.7 tok/s`** (`13.51 s`; **`98.3 tok/s`** at `INK_PF_CHUNK=8`), `ppl 3.675`, `93.2%` top-1.
+  - **`CAP=48`**: `1280 tok` = **`108.9 tok/s`** (`11.76 s` — **13.6×** vs patched llama.cpp!), `447 tok` = **`67.2 tok/s`** (`6.65 s`), `ppl 3.689`, `91.1%` top-1.
+  - **`CAP=32`**: `1280 tok` = **`121.4 tok/s`** (`10.54 s` — **15.2×** vs patched llama.cpp!).

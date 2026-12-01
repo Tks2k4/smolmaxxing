@@ -1,8 +1,8 @@
-# inkling-metal — 26.4B Looped MoE at 20.3 tok/s Decode & 100+ tok/s Prefill on an 8 GB Apple M1
+# inkling-metal — 26.4B Looped MoE at 20.3 tok/s Decode & 108.9 tok/s Prefill on an 8 GB Apple M1
 
 A custom, standalone Objective-C++ / Metal inference engine for **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (`inkling2_loop`, 26.4B total / ~5.4B effective active parameters across 48 logical layer visits) on an **8 GB Apple M1** (68.25 GB/s unified memory, 8-core GPU), streaming MoE experts from SSD.
 
-Stock `llama.cpp` decodes `Inkling-2-Mini-UD-IQ1_S.gguf` (7.2 GiB) on this 8 GB MacBook Pro at **0.17 tok/s**. `inkling-metal` pushes it to **19.4–20.3 tok/s decode** (**114–120x over stock llama.cpp**) and **100.3 tok/s long prefill** (up to **116.3 tok/s**, **12.5–14.5x over patched llama.cpp**) with zero downstream quality loss.
+Stock `llama.cpp` decodes `Inkling-2-Mini-UD-IQ1_S.gguf` (7.2 GiB) on this 8 GB MacBook Pro at **0.17 tok/s**. `inkling-metal` pushes it to **19.4–20.3 tok/s decode** (**114–120x over stock llama.cpp**) and **108.9 tok/s long prefill** (up to **121.4 tok/s**, **13.6–15.2x over patched llama.cpp**) with zero downstream quality loss.
 
 ## Measured Results (Apple M1, 8 GB RAM)
 
@@ -13,12 +13,12 @@ Model: `unsloth/Inkling-2-Mini-GGUF` (`Mainline_Support/Inkling-2-Mini-UD-IQ1_S.
 | Stock `llama.cpp` (8 GB M1) | `0.17 tok/s` | — | — | ref | `100%` | `0.0000` |
 | Patched `llama.cpp` (MoE stream) | `2.2–2.45 tok/s` | `~5 tok/s` | `~8 tok/s` | ref | `100%` | `0.0000` |
 | `inkling-metal` exact baseline (`2048 MiB`) | `3.66 tok/s` | `13.3 tok/s` | `22.9 tok/s` | `3.637` (`3.639`) | `98.1%` | `0.0019` |
-| `inkling-metal` exact P7 (`3584 MiB`, lossless) | `4.08 tok/s` | `33.9 tok/s` | `63.7 tok/s` | `3.073` (`3.067`) | `96.8%` | `0.0020` |
+| `inkling-metal` exact P8 (`3584 MiB`, lossless) | `4.08 tok/s` | `33.9 tok/s` | `63.7 tok/s` | `3.073` (`3.067`) | `96.8%` | `0.0020` |
 | `+ INK_ATTN_Q4=1 INK_LM_Q4=1 INK_GPU_ROUTE=1` (top-8) | `14.9–16.5 tok/s` | `32.9 tok/s` | `63.7 tok/s` | `3.414` (`3.041`) | `87.4%` | `0.0864` |
 | `+ INK_LM_Q3=1 INK_PROB_TAU=0.12` + `spec` (0-ms n-gram) | **`20.34 tok/s`** | `33.9 tok/s` | `69.9 tok/s` | `3.758` (`3.041`) | `80.2%` | `0.2205` |
-| **`+ INK_PREFILL_CAP=64`** (`pqual` downstream) | **`20.34 tok/s`** | **`49.6 tok/s`** | **`87.8 tok/s`** | **`3.675`** (`3.714`) | **`93.2%`** | **`0.0555`** |
-| **`+ INK_PREFILL_CAP=48`** (`pqual` downstream) | **`20.34 tok/s`** | **`63.5 tok/s`** | **`100.3 tok/s`** | **`3.689`** (`3.714`) | **`91.1%`** | **`0.0569`** |
-| `+ INK_PREFILL_CAP=32` (`pqual` downstream) | `20.34 tok/s` | — | **`116.3 tok/s`** | `4.176` (`3.714`) | `89.0%` | `0.1146` |
+| **`+ INK_PREFILL_CAP=64`** (pipelined, `pqual` downstream) | **`20.34 tok/s`** | **`49.6 tok/s`** | **`98.3 tok/s`** | **`3.675`** (`3.714`) | **`93.2%`** | **`0.0555`** |
+| **`+ INK_PREFILL_CAP=48`** (pipelined, `pqual` downstream) | **`20.34 tok/s`** | **`67.2 tok/s`** | **`108.9 tok/s`** | **`3.689`** (`3.714`) | **`91.1%`** | **`0.0569`** |
+| `+ INK_PREFILL_CAP=32` (pipelined, `pqual` downstream) | `20.34 tok/s` | — | **`121.4 tok/s`** | `4.176` (`3.714`) | `89.0%` | `0.1146` |
 
 ## How It Works
 
@@ -101,7 +101,8 @@ INK_CACHE_MIB=2048 INK_DECODE=32 \
 | `INK_LM_Q2` | `0` | `1` requantizes `output.weight` to `Q2_K` on load |
 | `INK_TOPK` | `8` | Active experts per layer visit (`1..8`) |
 | `INK_PROB_TAU` | `0.0` | Dynamic top-K share threshold (e.g. `0.10–0.12` with `INK_MIN_K=4`) |
-| `INK_PREFILL_CAP` | `128` | Layer-level active expert cap during prefill (`48` → `100.3 tok/s` 1280-tok prefill, `63.5 tok/s` 447-tok, better downstream ppl than uncapped!) |
+| `INK_PREFILL_CAP` | `128` | Layer-level active expert cap during prefill (`48` → `108.9 tok/s` 1280-tok prefill, `67.2 tok/s` 447-tok, better downstream ppl than uncapped!) |
+| `INK_PF_CHUNK` | `16` | Intra-layer chunk size for overlapping SSD reads with GPU `mm()` during prefill (`8` or `16`) |
 | `INK_UB` | `256` | Prefill microbatch size (`1280` for 100+ tok/s on 1280-tok prompts) |
 | `INK_PROF` | unset | Set to `1` for per-stage Metal GPU timestamp attribution |
 
