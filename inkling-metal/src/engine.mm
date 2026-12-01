@@ -1078,6 +1078,7 @@ struct Engine::Impl {
     float prob_tau = getenv("INK_PROB_TAU") ? (float) atof(getenv("INK_PROB_TAU")) : 0.0f;
     int   min_k    = getenv("INK_MIN_K")    ? atoi(getenv("INK_MIN_K")) : 4;
     int   prefill_cap = getenv("INK_PREFILL_CAP") ? std::max(N_USED, std::min(N_EXPERT, atoi(getenv("INK_PREFILL_CAP")))) : N_EXPERT;
+    int   prefill_topk = getenv("INK_PREFILL_TOPK") ? std::max(1, std::min(N_USED, atoi(getenv("INK_PREFILL_TOPK")))) : 0;
     bool fused_moe = !getenv("INK_FUSED_MOE") || atoi(getenv("INK_FUSED_MOE")) != 0;
     bool fused_dn = getenv("INK_FUSED_DN") && atoi(getenv("INK_FUSED_DN")) != 0;
     bool gpu_route = getenv("INK_GPU_ROUTE") && atoi(getenv("INK_GPU_ROUTE")) != 0;
@@ -1221,13 +1222,25 @@ struct Engine::Impl {
                 {N_HEAD, N_HEAD_KV, HEAD_DIM, N_REL, pos0, last, swa ? std::min(last + 1, ring) : last + 1, rg,
                  swa ? N_SWA : 0, l.extent, 1.0f / sqrtf((float) HEAD_DIM)};
         tag("attention");
-            [enc setComputePipelineState:pipe("ink_attn")];
-            [enc setBytes:&a length:sizeof(a) atIndex:0];
-            [enc setBuffer:b_q offset:0 atIndex:1];
-            [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
-            [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
-            [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            if (T >= 16) {
+                const int32_t T32 = T;
+                [enc setComputePipelineState:pipe("ink_attn_prefill")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_q offset:0 atIndex:1];
+                [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
+                [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
+                [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
+                [enc setBytes:&T32 length:sizeof(T32) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            } else {
+                [enc setComputePipelineState:pipe("ink_attn")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_q offset:0 atIndex:1];
+                [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
+                [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
+                [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            }
         }
         bar();
         tag("attn_out");
@@ -1564,8 +1577,8 @@ struct Engine::Impl {
                 order[x] = x;
             }
             std::partial_sort(order, order + N_USED, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
-            int tk = topk;
-            if (T > 1 && prob_tau > 0.0f) {
+            int tk = (T > 1 && prefill_topk > 0) ? prefill_topk : topk;
+            if (T > 1 && prob_tau > 0.0f && prefill_topk == 0) {
                 float psum = 0;
                 for (int k = 0; k < topk; ++k) psum += prob[order[k]];
                 const float thresh = prob_tau * psum;

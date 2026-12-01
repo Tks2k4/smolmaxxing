@@ -388,8 +388,8 @@ kernel void ink_attn(
     }
 }
 
-// Tiled FlashAttention prefill kernel: BQ=16 query tokens x BK=16 KV tokens per threadgroup (16x less KV DRAM traffic!)
-// Grid: (n_head, ceil(T / 16), 1), threadsPerThreadgroup: (32, 4, 1) -> 4 simdgroups, each owns 4 query tokens.
+// 0-shmem, 0-barrier GQA-3 lockstep prefill attention: grid (n_kv_heads, ceil(T / 4), 1), threads (32, 4, 1).
+// Each of the 4 simdgroups owns 1 query token (all 3 GQA Q heads) and steps j in lockstep -> 12x KV L1 reuse, full occupancy!
 kernel void ink_attn_prefill(
         constant ink_attn_args & a [[buffer(0)]],
         device const float * Q    [[buffer(1)]],
@@ -403,85 +403,81 @@ kernel void ink_attn_prefill(
         uint2 tg     [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half4 sh_k[16 * 32];   // [BK=16][32 float4 lanes] = 4 KB
-    threadgroup half4 sh_v[16 * 32];   // [BK=16][32 float4 lanes] = 4 KB
-    threadgroup int32_t sh_pj[16];
+    const int g = (int) tg.x;
+    const int t = (int) tg.y * 4 + (int) sgitg;
+    if (t >= T) return;
 
-    const int h = (int) tg.x;
-    const int t_base = (int) tg.y * 16;
-    const int g = h / (a.n_head / a.n_kv_heads);
+    const int h0 = g * 3;
     const int kvw = a.n_kv_heads * a.head_dim;
+    const int p = a.pos0 + t;
     const float LOG2E = 1.4426950408889634f;
     const float sc2 = a.scale * LOG2E;
+
+    const float4 q0 = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 0) * a.head_dim) + tiisg);
+    const float4 q1 = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 1) * a.head_dim) + tiisg);
+    const float4 q2 = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h0 + 2) * a.head_dim) + tiisg);
+    const float rr0 = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h0 + 0) * a.n_rel + tiisg] * LOG2E : 0.0f;
+    const float rr1 = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h0 + 1) * a.n_rel + tiisg] * LOG2E : 0.0f;
+    const float rr2 = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h0 + 2) * a.n_rel + tiisg] * LOG2E : 0.0f;
+    const float sk0 = sink[(int64_t) t * a.n_head + h0 + 0] * LOG2E;
+    const float sk1 = sink[(int64_t) t * a.n_head + h0 + 1] * LOG2E;
+    const float sk2 = sink[(int64_t) t * a.n_head + h0 + 2] * LOG2E;
+
     const int last_mod = a.ring > 0 ? a.last % a.ring : 0;
+    const bool linear = (a.ring == 0 || a.last < a.ring);
+    const int j_lo = (linear && a.window > 0) ? max(0, p - a.window + 1) : 0;
+    const int j_hi = linear ? min(a.n_cells, p + 1) : a.n_cells;
 
-    // Each simdgroup owns 4 query tokens: t0..t3
-    const int t0 = t_base + (int) sgitg * 4;
-    float4 q[4];
-    float rr[4], sk[4], m[4], s[4];
-    float4 acc[4];
-    int p[4];
-    for (int qi = 0; qi < 4; ++qi) {
-        const int t = t0 + qi;
-        p[qi] = a.pos0 + t;
-        if (t < T) {
-            q[qi] = *((device const float4 *)(Q + ((int64_t) t * a.n_head + h) * a.head_dim) + tiisg);
-            rr[qi] = tiisg < a.n_rel ? R[((int64_t) t * a.n_head + h) * a.n_rel + tiisg] * LOG2E : 0.0f;
-            sk[qi] = sink[(int64_t) t * a.n_head + h] * LOG2E;
-        } else {
-            q[qi] = 0.0f; rr[qi] = 0.0f; sk[qi] = 0.0f;
-        }
-        m[qi] = -INFINITY; s[qi] = 0.0f; acc[qi] = 0.0f;
-    }
-
-    const int p_min = a.pos0 + t_base;
-    const int p_max = a.pos0 + min(T - 1, t_base + 15);
-    const int j_start = (a.ring == 0 && a.window > 0) ? max(0, (p_min - a.window + 1) & ~15) : 0;
-    const int j_end   = (a.ring == 0) ? min(a.n_cells, p_max + 1) : a.n_cells;
+    float m0 = -INFINITY, s0 = 0.0f; float4 acc0 = 0.0f;
+    float m1 = -INFINITY, s1 = 0.0f; float4 acc1 = 0.0f;
+    float m2 = -INFINITY, s2 = 0.0f; float4 acc2 = 0.0f;
 
     device const half * kc_g = kc + g * a.head_dim;
     device const half * vc_g = vc + g * a.head_dim;
 
-    for (int jb = j_start; jb < j_end; jb += 16) {
-        const int bk = min(16, j_end - jb);
-        // Cooperative load of bk K/V rows (4 rows per simdgroup, 32 half4s per row)
-        for (int r = (int) sgitg; r < bk; r += 4) {
-            const int j = jb + r;
-            const int pj = a.ring > 0 ? (j <= last_mod ? a.last - (last_mod - j) : a.last - (last_mod + a.ring - j)) : j;
-            if (tiisg == 0) sh_pj[r] = pj;
-            sh_k[r * 32 + tiisg] = *((device const half4 *)(kc_g + (int64_t) j * kvw) + tiisg);
-            sh_v[r * 32 + tiisg] = *((device const half4 *)(vc_g + (int64_t) j * kvw) + tiisg);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = j_lo; j < j_hi; ++j) {
+        const int pj = linear ? j : (j <= last_mod ? a.last - (last_mod - j) : a.last - (last_mod + a.ring - j));
+        const int d = p - pj;
+        if (!linear && (pj < 0 || d < 0 || (a.window > 0 && d >= a.window))) continue;
 
-        for (int r = 0; r < bk; ++r) {
-            const int pj = sh_pj[r];
-            if (pj < 0 || pj > p_max || (a.window > 0 && p_min - pj >= a.window)) continue;
-            const float4 k = float4(sh_k[r * 32 + tiisg]);
-            const float4 v = float4(sh_v[r * 32 + tiisg]);
-            for (int qi = 0; qi < 4; ++qi) {
-                if (t0 + qi >= T) continue;
-                const int d = p[qi] - pj;
-                if (d < 0 || (a.window > 0 && d >= a.window)) continue;
-                const float rb = (d < a.extent && tiisg < a.n_rel) ? relb[tiisg + a.n_rel * d] : 0.0f;
-                const float l = simd_sum(dot(q[qi], k) * sc2 + rb * rr[qi]) - sk[qi];
-                const float mn = max(m[qi], l);
-                const float cprev = exp2(m[qi] - mn), cj = exp2(l - mn);
-                acc[qi] = acc[qi] * cprev + v * cj;
-                s[qi] = s[qi] * cprev + cj;
-                m[qi] = mn;
-            }
+        const float4 k = float4(*((device const half4 *)(kc_g + (int64_t) j * kvw) + tiisg));
+        const float4 v = float4(*((device const half4 *)(vc_g + (int64_t) j * kvw) + tiisg));
+        const float rb = (d < a.extent && tiisg < a.n_rel) ? relb[tiisg + a.n_rel * d] : 0.0f;
+
+        {
+            const float l = simd_sum(dot(q0, k) * sc2 + rb * rr0) - sk0;
+            const float mn = max(m0, l);
+            const float cprev = exp2(m0 - mn), cj = exp2(l - mn);
+            acc0 = acc0 * cprev + v * cj; s0 = s0 * cprev + cj; m0 = mn;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const float l = simd_sum(dot(q1, k) * sc2 + rb * rr1) - sk1;
+            const float mn = max(m1, l);
+            const float cprev = exp2(m1 - mn), cj = exp2(l - mn);
+            acc1 = acc1 * cprev + v * cj; s1 = s1 * cprev + cj; m1 = mn;
+        }
+        {
+            const float l = simd_sum(dot(q2, k) * sc2 + rb * rr2) - sk2;
+            const float mn = max(m2, l);
+            const float cprev = exp2(m2 - mn), cj = exp2(l - mn);
+            acc2 = acc2 * cprev + v * cj; s2 = s2 * cprev + cj; m2 = mn;
+        }
     }
 
-    for (int qi = 0; qi < 4; ++qi) {
-        const int t = t0 + qi;
-        if (t >= T) continue;
-        const float M = max(0.0f, m[qi]);
-        const float c = m[qi] == -INFINITY ? 0.0f : exp2(m[qi] - M);
-        const float S = exp2(-M) + s[qi] * c;
-        *((device float4 *)(out + ((int64_t) t * a.n_head + h) * a.head_dim) + tiisg) = (acc[qi] * c) / S;
+    {
+        const float M = max(0.0f, m0);
+        const float c = m0 == -INFINITY ? 0.0f : exp2(m0 - M);
+        *((device float4 *)(out + ((int64_t) t * a.n_head + h0 + 0) * a.head_dim) + tiisg) = (acc0 * c) / (exp2(-M) + s0 * c);
+    }
+    {
+        const float M = max(0.0f, m1);
+        const float c = m1 == -INFINITY ? 0.0f : exp2(m1 - M);
+        *((device float4 *)(out + ((int64_t) t * a.n_head + h0 + 1) * a.head_dim) + tiisg) = (acc1 * c) / (exp2(-M) + s1 * c);
+    }
+    {
+        const float M = max(0.0f, m2);
+        const float c = m2 == -INFINITY ? 0.0f : exp2(m2 - M);
+        *((device float4 *)(out + ((int64_t) t * a.n_head + h0 + 2) * a.head_dim) + tiisg) = (acc2 * c) / (exp2(-M) + s2 * c);
     }
 }
 

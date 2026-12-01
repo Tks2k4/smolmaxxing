@@ -106,3 +106,10 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - `CAP=64`: `1280 tok` = **`94.7 tok/s`** (`13.51 s`; **`98.3 tok/s`** at `INK_PF_CHUNK=8`), `ppl 3.675`, `93.2%` top-1.
   - **`CAP=48`**: `1280 tok` = **`108.9 tok/s`** (`11.76 s` — **13.6×** vs patched llama.cpp!), `447 tok` = **`67.2 tok/s`** (`6.65 s`), `ppl 3.689`, `91.1%` top-1.
   - **`CAP=32`**: `1280 tok` = **`121.4 tok/s`** (`10.54 s` — **15.2×** vs patched llama.cpp!).
+
+## P9 — 0-shmem lockstep GQA-3 prefill attention & `INK_PREFILL_TOPK` (2026-12-02)
+- **0-shmem, 0-barrier GQA-3 lockstep `ink_attn_prefill`**: grid `(N_HEAD_KV=8, ceil(T/4), 1)`, threads `(32, 4, 1)`; each simdgroup owns 1 query token (all 3 GQA Q heads) stepping `j` in lockstep (12× L1 KV reuse, zero threadgroup memory, zero barriers). Shaves another ~170 ms off 1280-tok prefill GPU wait (`6.52 s → 6.35 s`).
+- **`INK_PREFILL_TOPK`**: separate prefill top-K knob (while keeping full decode quality):
+  - `CAP=48 + PREFILL_TOPK=4`: `1280 tok` = **`108.1 tok/s`** (`11.84 s`, `gpu wait 6.31 s`), `pqual` = `ppl 3.960`, `86.4%` top-1.
+  - `CAP=48 + PREFILL_TOPK=3`: `1280 tok` = **`111.9 tok/s`** (`11.44 s`, `gpu wait 5.98 s`), `pqual` = `ppl 4.182`, `85.9%` top-1.
+  - `CAP=48 + PROB_TAU=0.12` remains the best quality-preserving prefill sweet spot (`108.9 tok/s`, `ppl 3.689`, `91.1%` top-1).
