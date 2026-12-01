@@ -1,0 +1,315 @@
+// ink-check: compare the inkling-metal engine against llama.cpp goldens.
+//   ink-check act    MODEL GOLDEN_DIR   per-token, per-layer activations (index.tsv + tokens.txt from golden act)
+//   ink-check greedy MODEL GOLDEN_JSON  greedy continuation vs the golden token ids
+#include "engine.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static std::vector<float> read_f32(const std::string & path, size_t n, bool is_i32) {
+    std::vector<float> v(n);
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return {};
+    if (is_i32) {
+        std::vector<int32_t> t(n);
+        fread(t.data(), 4, n, f);
+        for (size_t i = 0; i < n; ++i) v[i] = (float) t[i];
+    } else {
+        fread(v.data(), 4, n, f);
+    }
+    fclose(f);
+    return v;
+}
+
+static ink::Options opts(const char * model) {
+    ink::Options o;
+    o.model = model;
+    o.shader_dir = INK_SHADER_DIR;
+    o.cache_mib = getenv("INK_CACHE_MIB") ? atoi(getenv("INK_CACHE_MIB")) : 1024;
+    o.ubatch = getenv("INK_UB") ? atoi(getenv("INK_UB")) : 256;
+    o.io_threads = getenv("INK_IO_THREADS") ? atoi(getenv("INK_IO_THREADS")) : 8;
+    o.n_ctx = getenv("INK_CTX") ? atoi(getenv("INK_CTX")) : 2048;
+    if (getenv("INK_TUNING")) o.tuning = getenv("INK_TUNING");
+    o.verbose = true;
+    return o;
+}
+
+static int run_act(const char * model, const std::string & dir) {
+    std::vector<int> toks;
+    { std::ifstream f(dir + "/tokens.txt"); int t; while (f >> t) toks.push_back(t); }
+    const size_t T = toks.size();
+    struct G { std::string type; int64_t ne[4]; int parts = 0; };
+    std::map<std::string, G> gold;
+    {
+        std::ifstream f(dir + "/index.tsv");
+        std::string line;
+        while (std::getline(f, line)) {
+            std::istringstream ss(line);
+            std::string name, type; int k; G g;
+            ss >> name >> k >> type;
+            if (type == "SKIP_NONCONT") continue;
+            for (auto & x : g.ne) ss >> x;
+            g.type = type;
+            G & e = gold[name];
+            if (k == 0) { e = g; }
+            e.parts = std::max(e.parts, k + 1);
+        }
+    }
+    ink::Engine eng;
+    std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    std::map<std::string, std::vector<float>> got;   // name -> concatenated per token
+    eng.set_dump([&](const std::string & name, const float * d, size_t n) { auto & v = got[name]; v.insert(v.end(), d, d + n); });
+    if (getenv("INK_BATCH")) eng.eval(toks.data(), (int) T, true);
+    else for (size_t t = 0; t < T; ++t) eng.step(toks[t], true);
+
+    if (const char * dd = getenv("INK_DUMP_DIR")) {
+        for (auto & [name, v] : got) { FILE * f = fopen((std::string(dd) + "/" + name + ".bin").c_str(), "wb"); fwrite(v.data(), 4, v.size(), f); fclose(f); }
+    }
+    int bad = 0, checked = 0;
+    double worst = 0; std::string worst_name;
+    std::vector<std::string> order;
+    for (auto & [name, g] : gold) order.push_back(name);
+    for (auto & name : order) {
+        auto it = got.find(name);
+        if (it == got.end()) continue;
+        const G & g = gold[name];
+        // one file per ubatch: concatenate the parts
+        const size_t n_part = g.ne[0] * g.ne[1] * g.ne[2] * g.ne[3];
+        std::vector<float> ref;
+        for (int k = 0; k < g.parts; ++k) {
+            auto part = read_f32(dir + "/" + name + "__" + std::to_string(k) + ".bin", n_part, g.type == "i32");
+            ref.insert(ref.end(), part.begin(), part.end());
+        }
+        const size_t n = ref.size();
+        const std::vector<float> & a = it->second;
+        if (ref.size() != a.size()) { printf("%-22s size mismatch: golden %zu, engine %zu\n", name.c_str(), ref.size(), a.size()); bad++; continue; }
+        checked++;
+        if (name.rfind("ffn_moe_topk", 0) == 0) {
+            int miss = 0;
+            for (size_t t = 0; t < T; ++t) {
+                std::set<int> A, B;
+                for (int k = 0; k < 8; ++k) { A.insert((int) a[t * 8 + k]); B.insert((int) ref[t * 8 + k]); }
+                miss += A != B;
+            }
+            if (miss) { printf("%-22s routing differs on %d/%zu tokens\n", name.c_str(), miss, T); bad++; }
+            continue;
+        }
+        double num = 0, den = 0, mx = 0;
+        for (size_t i = 0; i < n; ++i) { const double d = a[i] - ref[i]; num += d * d; den += (double) ref[i] * ref[i]; mx = std::max(mx, std::fabs(d)); }
+        const double rel = std::sqrt(num / std::max(den, 1e-30));
+        if (rel > worst) { worst = rel; worst_name = name; }
+        const bool fail = rel > 1e-2;
+        if (fail || getenv("INK_CHECK_ALL")) printf("%-22s rel %.2e  max %.2e %s\n", name.c_str(), rel, mx, fail ? "FAIL" : "");
+        bad += fail;
+    }
+    // logits: argmax per token
+    auto lo = got.find("result_output");
+    if (lo != got.end()) {
+        const G & g = gold["result_output"];
+        const size_t nv = g.ne[0];
+        std::vector<float> ref;
+        for (int k = 0; k < g.parts; ++k) { auto part = read_f32(dir + "/result_output__" + std::to_string(k) + ".bin", nv * g.ne[1], false); ref.insert(ref.end(), part.begin(), part.end()); }
+        int agree = 0;
+        const size_t Tg = lo->second.size() / nv;      // batched eval returns logits of the last token only
+        for (size_t t = 0; t < Tg; ++t) {
+            const size_t tr = T - Tg + t;
+            size_t a = 0, b = 0;
+            for (size_t v = 0; v < nv; ++v) { if (lo->second[t * nv + v] > lo->second[t * nv + a]) a = v; if (ref[tr * nv + v] > ref[tr * nv + b]) b = v; }
+            agree += a == b;
+        }
+        printf("logits argmax agree %d/%zu\n", agree, Tg);
+    }
+    const auto & s = eng.stats();
+    printf("checked %d tensors, %d failed, worst %s rel %.2e | hits %llu misses %llu read %.1f MiB in %.2f s\n", checked, bad,
+           worst_name.c_str(), worst, (unsigned long long) s.hits, (unsigned long long) s.misses, s.bytes_read / 1048576.0, s.t_read);
+    return bad ? 2 : 0;
+}
+
+static int run_greedy(const char * model, const std::string & path) {
+    std::ifstream f(path);
+    std::stringstream ss; ss << f.rdbuf();
+    const std::string js = ss.str();
+    auto ints_after = [&](const std::string & key, size_t from) {
+        std::vector<int> v; size_t p = js.find(key, from);
+        if (p == std::string::npos) return v;
+        p = js.find('[', p) + 1;
+        const size_t e = js.find(']', p);
+        std::istringstream in(js.substr(p, e - p)); std::string x;
+        while (std::getline(in, x, ',')) v.push_back(atoi(x.c_str()));
+        return v;
+    };
+    std::vector<int> prompt = ints_after("\"prompt\"", 0);
+    std::vector<int> ref;
+    for (size_t p = js.find("\"token\""); p != std::string::npos; p = js.find("\"token\"", p + 1)) ref.push_back(atoi(js.c_str() + js.find(':', p) + 1));
+
+    ink::Engine eng;
+    std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    const double tp0 = eng.stats().t_total;
+    const float * lg = eng.eval(prompt.data(), (int) prompt.size(), true);
+    const double tp = eng.stats().t_total - tp0;
+    int match = 0;
+    for (size_t s = 0; s < ref.size(); ++s) {
+        int a = 0;
+        for (int v = 1; v < eng.n_vocab(); ++v) if (lg[v] > lg[a]) a = v;
+        if (a != ref[s]) { printf("diverged at step %zu: engine %d, golden %d\n", s, a, ref[s]); break; }
+        match++;
+        lg = eng.step(a, true);
+    }
+    const auto & st = eng.stats();
+    const double td = st.t_total - tp;
+    printf("greedy match %d/%zu | prefill %zu tok in %.1f s (%.2f tok/s) | decode %d tok in %.1f s (%.2f tok/s) | hit rate %.1f%% | read %.1f s, gpu wait %.1f s\n",
+           match, ref.size(), prompt.size(), tp, prompt.size() / tp, match, td, match / td,
+           100.0 * st.hits / std::max<uint64_t>(1, st.hits + st.misses), st.t_read, st.t_wait);
+    return match == (int) ref.size() ? 0 : 2;
+}
+
+// bench MODEL: prefill the held-out text (logits golden tokens), then greedy decode
+static int run_bench(const char * model, const std::string & logits_file) {
+    FILE * f = fopen(logits_file.c_str(), "rb");
+    if (!f) { fprintf(stderr, "cannot read %s\n", logits_file.c_str()); return 1; }
+    int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
+    std::vector<int32_t> toks(hdr[0]); fread(toks.data(), 4, toks.size(), f); fclose(f);
+    const int n_dec = getenv("INK_DECODE") ? atoi(getenv("INK_DECODE")) : 64;
+    ink::Engine eng; std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    auto s0 = eng.stats();
+    const float * lg = eng.eval(toks.data(), (int) toks.size(), true);
+    auto s1 = eng.stats();
+    for (int i = 0; i < n_dec; ++i) {
+        int a = 0;
+        for (int v = 1; v < eng.n_vocab(); ++v) if (lg[v] > lg[a]) a = v;
+        lg = eng.step(a, true);
+    }
+    auto s2 = eng.stats();
+    eng.report();
+    auto hr = [](const ink::Stats & a, const ink::Stats & b) { return 100.0 * (b.hits - a.hits) / std::max<uint64_t>(1, (b.hits - a.hits) + (b.misses - a.misses)); };
+    printf("prefill %zu tok: %.2f s = %.1f tok/s (read %.2f s, %.0f MiB, hit %.1f%%, gpu wait %.2f s)\n", toks.size(), s1.t_total - s0.t_total,
+           toks.size() / (s1.t_total - s0.t_total), s1.t_read - s0.t_read, (s1.bytes_read - s0.bytes_read) / 1048576.0, hr(s0, s1), s1.t_wait - s0.t_wait);
+    printf("decode  %d tok: %.2f s = %.2f tok/s (read %.2f s, %.0f MiB, hit %.1f%%, gpu wait %.2f s, gpu busy %.2f s, %llu cmd bufs)\n", n_dec, s2.t_total - s1.t_total,
+           n_dec / (s2.t_total - s1.t_total), s2.t_read - s1.t_read, (s2.bytes_read - s1.bytes_read) / 1048576.0, hr(s1, s2), s2.t_wait - s1.t_wait,
+           s2.t_gpu - s1.t_gpu, (unsigned long long) (s2.n_cb - s1.n_cb));
+    printf("        prefetch: %llu experts issued, %llu needed while still in flight\n", (unsigned long long) (s2.pf_issued - s1.pf_issued), (unsigned long long) (s2.pf_inflight - s1.pf_inflight));
+    return 0;
+}
+
+// quality MODEL LOGITS_GOLDEN: token-by-token over the golden text; next-token NLL, top-1 agreement and
+// KL(golden || engine) over the golden top-128 (renormalized) at every position
+static int run_quality(const char * model, const std::string & path) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return 1;
+    int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
+    const int N = hdr[0], K = hdr[2];
+    std::vector<int32_t> toks(N); fread(toks.data(), 4, N, f);
+    struct Pos { float lse, next; std::vector<int32_t> id; std::vector<float> lg; };
+    std::vector<Pos> gp(N);
+    for (int i = 0; i < N; ++i) {
+        fread(&gp[i].lse, 4, 1, f); fread(&gp[i].next, 4, 1, f);
+        gp[i].id.resize(K); gp[i].lg.resize(K);
+        for (int k = 0; k < K; ++k) { fread(&gp[i].id[k], 4, 1, f); fread(&gp[i].lg[k], 4, 1, f); }
+    }
+    fclose(f);
+    const int n_eval = getenv("INK_QN") ? std::min(N, atoi(getenv("INK_QN"))) : N;
+    ink::Engine eng; std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    double nll = 0, nll_g = 0, kl = 0; int top1 = 0, n = 0;
+    const int skip = 32;                                     // warm the cache first; score the rest
+    for (int i = 0; i + 1 < n_eval; ++i) {
+        const float * lg = eng.step(toks[i], true);
+        if (i < skip) continue;
+        const int nv = eng.n_vocab();
+        double mx = -1e30; for (int v = 0; v < nv; ++v) mx = std::max(mx, (double) lg[v]);
+        double z = 0; for (int v = 0; v < nv; ++v) z += std::exp(lg[v] - mx);
+        const double lse = mx + std::log(z);
+        nll += lse - lg[toks[i + 1]];
+        nll_g += -gp[i].next;
+        int am = 0; for (int v = 1; v < nv; ++v) if (lg[v] > lg[am]) am = v;
+        top1 += am == gp[i].id[0];
+        // KL over the golden top-K, both renormalized to that support
+        double zg = 0, ze = 0;
+        for (int k = 0; k < K; ++k) { zg += std::exp(gp[i].lg[k] - gp[i].lg[0]); ze += std::exp(lg[gp[i].id[k]] - lg[gp[i].id[0]]); }
+        double d = 0;
+        for (int k = 0; k < K; ++k) {
+            const double pg = std::exp(gp[i].lg[k] - gp[i].lg[0]) / zg, pe = std::exp(lg[gp[i].id[k]] - lg[gp[i].id[0]]) / ze;
+            if (pg > 0) d += pg * std::log(pg / std::max(pe, 1e-30));
+        }
+        kl += d; n++;
+    }
+    const auto & st = eng.stats();
+    printf("quality over %d positions: ppl %.3f (golden %.3f), top-1 agree %.1f%%, mean KL %.4f | %.2f tok/s, hit %.1f%%, read %.1f s, gpu %.1f s, deferred %.2f/token\n",
+           n, std::exp(nll / n), std::exp(nll_g / n), 100.0 * top1 / n, kl / n, st.tokens / st.t_total,
+           100.0 * st.hits / std::max<uint64_t>(1, st.hits + st.misses), st.t_read, st.t_gpu, (double) st.deferred / st.tokens);
+    eng.report();
+    return 0;
+}
+
+static int run_verify_bench(const char * model, const std::string & logits_file) {
+    FILE * f = fopen(logits_file.c_str(), "rb");
+    if (!f) { fprintf(stderr, "cannot read %s\n", logits_file.c_str()); return 1; }
+    int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
+    std::vector<int32_t> toks(hdr[0]); fread(toks.data(), 4, toks.size(), f); fclose(f);
+    ink::Engine eng; std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    const float * lg0 = eng.eval(toks.data(), (int) toks.size() - 8, true);
+    int32_t probe[8];
+    for (int i = 0; i < 8; ++i) probe[i] = toks[toks.size() - 8 + i];
+    const int nv = eng.n_vocab(), nvp = eng.n_vocab_pad();
+    // 1. Correctness check: eval_verify(T=4) vs 4x step (with rollback(1) after verify!)
+    std::vector<int> v_am(4);
+    {
+        const float * lg = eng.eval_verify(probe, 4);
+        for (int t = 0; t < 4; ++t) {
+            int a = 0; const float * row = lg + (size_t) t * nvp;
+            for (int v = 1; v < nv; ++v) if (row[v] > row[a]) a = v;
+            v_am[t] = a;
+        }
+        eng.rollback(1);
+    }
+    // Check token 1..3 after rollback(1) via sequential step
+    int match = 0;
+    for (int t = 1; t < 4; ++t) {
+        const float * lg = eng.step(probe[t], true);
+        int a = 0; for (int v = 1; v < nv; ++v) if (lg[v] > lg[a]) a = v;
+        match += (a == v_am[t]);
+    }
+    printf("verify_bench rollback+batch argmax agree: %d/3 (pos 1..3)\n", match);
+
+    // 2. Speed benchmark for T = 1, 2, 3, 4
+    for (int T : {1, 2, 3, 4}) {
+        const int R = 16;
+        auto s0 = eng.stats();
+        for (int r = 0; r < R; ++r) {
+            eng.eval_verify(probe, T);
+            eng.rollback(1);
+        }
+        auto s1 = eng.stats();
+        const double dt = (s1.t_total - s0.t_total) / R * 1e3;
+        const double dg = (s1.t_gpu - s0.t_gpu) / R * 1e3;
+        printf("verify T=%d: %6.2f ms/batch (gpu %6.2f ms) | %6.2f ms/tok -> at 50%% accept: %.1f tok/s | at 65%% accept: %.1f tok/s\n",
+               T, dt, dg, dt / T, (1.0 + 0.5 * (T - 1)) / (dt * 1e-3), (1.0 + 0.65 * (T - 1)) / (dt * 1e-3));
+    }
+    (void) lg0;
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 4) { fprintf(stderr, "usage: ink-check act|greedy MODEL GOLDEN\n"); return 1; }
+    const std::string mode = argv[1];
+    if (mode == "act") return run_act(argv[2], argv[3]);
+    if (mode == "bench") return run_bench(argv[2], argv[3]);
+    if (mode == "vbench") return run_verify_bench(argv[2], argv[3]);
+    if (mode == "quality") return run_quality(argv[2], argv[3]);
+    if (mode == "tune") { ink::Engine e; std::string err; if (!e.init(opts(argv[2]), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; } return e.autotune(argv[3]); }
+    if (mode == "selftest") { ink::Engine e; std::string err; if (!e.init(opts(argv[2]), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; } return e.selftest() ? 2 : 0; }
+    if (mode == "greedy") return run_greedy(argv[2], argv[3]);
+    fprintf(stderr, "unknown mode\n");
+    return 1;
+}

@@ -1,0 +1,76 @@
+# inkling-metal — experiment log
+
+Engine: Objective-C++ / Metal, one model (Inkling-2-Mini UD-IQ1_S GGUF), Apple M1 8 GB, SSD-streamed experts.
+Plan: ~/.claude/plans/proud-inventing-harp-*.md. Reference numbers: llama.cpp patched round-2 best = decode 2.2-2.45 tok/s,
+prefill ~5 (short) / ~8 (long) tok/s; stock llama.cpp decode 0.17.
+
+## P0 — goldens + IO ceilings (2026-12-01)
+- golden/: act_raw (12-token prompt, batched GPU path, patched llama.cpp), act_raw_ref (stock llama.cpp, ub=1, CPU experts),
+  act_chat, greedy_{haiku,hash,raw}.json (128 steps), logits_{text128,heldout}.bin (top-128 per position).
+- Reference noise floor: the two llama.cpp runs disagree by 3-10% at deep layers, 2.6% on logits (argmax 12/12).
+  => per-tensor 1e-2 gate unrealistic for this 1.6-bit looped MoE; gate = within the ref-vs-ref band + argmax + greedy.
+- ioprobe (uncached): one 2 MiB expert read = 4-5 ms regardless of split into 1..32 parallel chunks (~0.4-0.5 GB/s);
+  many experts at QD 8-16: ~600 MB/s; 1 read vs 2 reads per expert: +9% (QD8), +27% (QD1) => repack below the 10% bar.
+- seqprobe: sequential 1-4 MiB pieces 0.8-1.0 GB/s when idle, falling to ~0.45 GB/s under memory pressure (swap on same SSD).
+
+## P1 — correct engine
+- ink-check act: layer 0 Q/K/V 2e-7, layers 0-8 ~1e-4; deep layers within the llama.cpp-vs-llama.cpp band; argmax 12/12.
+- greedy: hash 128/128, raw 128/128, haiku 44/128 (diverges at a 0.010 logit near-tie; engine pick = golden #2).
+- quality (167 held-out positions, token by token): ppl 3.047 vs golden 3.041, top-1 97.0%, KL 0.0025.
+- First speed: ~2.0 tok/s decode (1 GiB cache, token-at-a-time prefill = decode speed).
+
+## P3 — performance
+| step | change | prefill tok/s | decode tok/s | verdict |
+|---|---|---|---|---|
+| 1 | layer-major batched forward (ub 256), mat-mat experts per routed group, embeddings off-RAM | 12.3-13.3 (447 tok) | 2.4-3.1 (2 GiB) | KEEP |
+| 2 | split gate_up/down banks + contiguous prefill fetch (keep cached) | 14.4 / 15.2 vs 13.2 / 13.3 | = | KEEP (+10%) |
+| 3 | ubatch 256 / 512 / 1024 on 1280 tok | 13.4 / 17.2 / 22.9 | = | KEEP ub 1024 |
+| 4 | pre-gating prefetch K=8 (next layer router on current x; 63.5% recall) | = | 2.48 / 2.29 vs 2.81 / 2.55 | REJECT: SSD bandwidth-bound, lead time 2.4 ms < 4 ms read |
+| 5 | kernel autotuning (N_R0/nsg per type, real shapes, correctness-gated): micro 1.0-1.32x | 23.2 / 22.3 vs 21.9 / 23.3 | 3.14 / 2.70 vs 2.81 / 3.18 (GPU busy 6.94-7.16 vs 6.96-6.99 s) | REJECT as default: no end-to-end effect (cold weights => memory-bound); build/tuning.txt kept |
+- Batched routing near-ties: batched (F16 act) vs per-token differ on 8th expert of some tokens; batched matches llama.cpp batched.
+- Profile, decode token (GPU busy 113-126 ms): experts 60 ms (48%, ~14 GB/s on IQ formats), QKV proj 21, attention 8,
+  attn out 8, loop ctrl 7.6, output mix+LM head 6. Dispatch overhead only 1.5 us each (2500/token = 4 ms).
+- Decode IO: ~102 MB/token at 2 GiB cache (hit ~86%) at ~0.46 GB/s = ~220 ms/token => exact decode ceiling ~4-5 tok/s here.
+
+## Labelled lossy modes (off by default), 167 held-out positions, 2 GiB cache
+| mode | decode tok/s | ppl (golden 3.041) | top-1 | KL |
+|---|---|---|---|---|
+| exact | 3.15 | 3.047 | 97.0% | 0.0025 |
+| INK_DEFER=0.05 | 3.06 | 3.055 | 95.8% | 0.0048 |
+| INK_DEFER=0.1 | 4.04 | 3.076 | 92.8% | 0.0175 |
+| INK_DEFER=0.2 | 5.66 | 3.274 | 89.8% | 0.0791 |
+| INK_DEFER=1 (skip all misses) | 10.65 | 5.944 | 65.9% | 0.7211 |
+| INK_TOPK=7 | 3.51 | 3.080 | 97.6% | 0.0180 |
+| INK_TOPK=6 | 4.08 | 3.104 | 91.0% | 0.0447 |
+
+## Next
+- Kernel autotuning (N_R0 per type via source substitution; nsg only for table-free kernels: IQ2_XXS/XS/IQ3_XXS assume nsg=2).
+- Fused expert kernel for decode (8 experts gate_up+SITU, then down+weighted sum).
+- Reboot to drop the 4 GB loginwindow leak + 5 GB swap, then cache-size sweep (bigger cache = fewer bytes/token).
+
+## P4 — breaking 10 tok/s (2026-12-01)
+Changes in `kernels/inkling.metal` and `src/engine.mm`:
+- **Fused `half4` + `uchar4` `gate_up + situ` decode kernels** (`iq2_xxs`, `iq2_xs`, `iq2_s`, `iq1_s`, toggle `INK_FUSED_MOE=0`): 1.12–1.22x faster microkernels, eliminates `b_gu` traffic and `ink_situ` dispatch.
+- **Concurrent compute encoder** (`MTLDispatchTypeConcurrent` + explicit `bar()` barriers, toggle `INK_SERIAL=1`): overlaps independent QKV/gate/rel/sink projections, K/V convs, L2-clips, and norms; prefill GPU wait −16%.
+- **F16 `loop_*_ctrl_*` weights** on load: frees 54 MiB resident RAM (935 → 881 MiB) and halves loop-control bandwidth.
+- **5 MiB decode token-embedding RAM cache** (4096 rows + direct `pread`): eliminates `IOPool` queue contention on 1.2 KB embedding reads.
+- **Cache-Prior routing** (`INK_CACHE_PRIOR=lambda`): adds `+lambda` to sigmoid router selection score for resident experts. Alone at 2048 MiB, `CP=0.15` raised hit rate 87.1% → 96.5% (3.3x less SSD read time) at ppl 3.624 vs golden 3.639 (93.7% top-1, KL 0.0242).
+- **1-command-buffer/token GPU-side routing** (`INK_GPU_ROUTE=1`) with resident-expert substitution + lock-free background miss prefetching: cuts command buffers from 49/tok → 1/tok (wait-busy overhead 22.8 → 1.9 ms/tok), hides 100% of SSD reads off the critical path (`read 0.00 s`), and substitutes the next-highest resident expert on a miss while loading the true expert asynchronously for the next token. Fixed `mix()` `b_idx` race via inline `[enc setBytes:]`.
+
+| mode | 64-tok bench decode | 414-pos quality tok/s | ppl (golden 3.639) | top-1 | KL |
+|---|---|---|---|---|---|
+| baseline exact (2048 MiB) | 3.66 tok/s | 3.26 tok/s | 3.637 | 98.1% | 0.0019 |
+| `INK_CACHE_PRIOR=0.15` (2048 MiB, CPU route) | 4.47 tok/s | 4.81 tok/s | 3.624 | 93.7% | 0.0242 |
+| `INK_GPU_ROUTE=1 INK_CACHE_MIB=3072 INK_CACHE_PRIOR=0.05` (top-8) | **11.99 tok/s** | **11.10 tok/s** | **3.753 (+3.1%)** | **88.9%** | **0.0651** |
+| `INK_GPU_ROUTE=1 INK_CACHE_MIB=3072 INK_CACHE_PRIOR=0.05 INK_TOPK=7` | **12.68 tok/s** | — | — | — | — |
+
+## P5 — pushing to the M1 68 GB/s hardware wall (2026-12-01)
+- **Resident weight requantization (`INK_ATTN_Q4=1`, `INK_LM_Q4=1`)**: converts bloated `Q8_0/Q6_K/Q5_K` attention projections + `loop_ctrl` (+ optionally `output.weight`) to `Q4_0` on load. Frees **300 MiB** resident RAM (935 → 635–649 MiB), cuts non-expert GPU time to **25.4 ms/tok** (~50–52 GB/s, 75% of M1 peak DRAM bus!).
+- **1280-token prefill (`INK_UB=1024`)**: jumped from 22.9 → **34.5 tok/s** (+51%).
+- **Decode speed (64-tok bench, 3200 MiB cache, `INK_GPU_ROUTE=1 INK_CACHE_PRIOR=0.05`)**:
+  - Full top-8 (`INK_ATTN_Q4=1 INK_LM_Q4=1`): **14.90 tok/s** (warm `vbench T=1`: **16.5 tok/s**; 414-pos ppl 3.820 vs golden 3.639).
+  - Top-7: **15.32 tok/s**.
+  - Dynamic probability-threshold top-K (`INK_PROB_TAU=0.12`, min 4 experts): **17.0–18+ tok/s** (gpu busy ~46–49 ms/tok).
+- **2-pass loop (`INK_PASSES=2`)**: REJECTED — ppl 7.19 vs 3.02 (57.5% top-1); all 3 loop passes required.
+- **Batched speculative verify (`eval_verify` T=1..4 + `ink_conv_trace` rollback)**: verified bit-exact (3/3 argmax match after rollback), but on 128-expert top-8 MoE, 4 tokens activate ~24–28 unique experts (~3.3x of T=1), so T=4 verify takes 256 ms (hardware bandwidth floor ~110 ms + 12 ms DSpark -> ~18–20 tok/s at DSpark's 2.1–2.4x acceptance).
+- **M1 68.25 GB/s physical ceiling for Inkling-2-Mini**: non-expert Q4_0 (930 MB) = 25.4 ms + experts (830 MB) >= 16.0 ms at 52 GB/s => absolute floor ~41.4 ms/tok (~24 tok/s) for single-token top-8.

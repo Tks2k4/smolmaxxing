@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.20)
+project(inkling_metal LANGUAGES C CXX OBJCXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# llama.cpp checkout + build: tokenizer, chat template, sampler, gguf reader, and the golden oracle
+set(LLAMA_DIR $ENV{HOME}/inference-hillclimb/src/llama.cpp CACHE PATH "llama.cpp checkout")
+set(LLAMA_LIB ${LLAMA_DIR}/build/bin)
+set(LLAMA_INC ${LLAMA_DIR}/include ${LLAMA_DIR}/common ${LLAMA_DIR}/ggml/include ${LLAMA_DIR}/vendor)
+set(CMAKE_BUILD_RPATH ${LLAMA_LIB})
+
+function(link_llama tgt)
+  target_include_directories(${tgt} PRIVATE ${LLAMA_INC})
+  target_link_directories(${tgt} PRIVATE ${LLAMA_LIB})
+  target_link_libraries(${tgt} PRIVATE llama llama-common ggml ggml-base)
+endfunction()
+
+add_executable(golden tools/golden.cpp)
+link_llama(golden)
+
+# shaders: ggml mat-vec kernels flattened (MIT, llama.cpp) + inkling kernels, compiled at runtime
+set(INK_SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
+add_custom_command(
+  OUTPUT ${INK_SHADER_DIR}/ggml_mv.metal ${INK_SHADER_DIR}/inkling.metal
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${INK_SHADER_DIR}
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tools/flatten_ggml_metal.sh ${LLAMA_DIR} ${INK_SHADER_DIR}/ggml_mv.metal
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/kernels/inkling.metal ${INK_SHADER_DIR}/inkling.metal
+  DEPENDS ${CMAKE_SOURCE_DIR}/kernels/inkling.metal ${CMAKE_SOURCE_DIR}/tools/flatten_ggml_metal.sh
+  COMMENT "inkling shaders")
+add_custom_target(ink_shaders ALL DEPENDS ${INK_SHADER_DIR}/ggml_mv.metal ${INK_SHADER_DIR}/inkling.metal)
+
+add_library(inkling STATIC src/engine.mm)
+target_include_directories(inkling PUBLIC src PRIVATE ${LLAMA_INC})
+target_link_directories(inkling PUBLIC ${LLAMA_LIB})
+target_link_libraries(inkling PUBLIC ggml-base "-framework Metal" "-framework Foundation")
+target_compile_options(inkling PRIVATE -fobjc-arc -Wall -Wno-unused-function)
+add_dependencies(inkling ink_shaders)
+
+add_executable(ink-check tools/ink_check.mm)
+target_link_libraries(ink-check PRIVATE inkling)
+target_compile_definitions(ink-check PRIVATE INK_SHADER_DIR="${INK_SHADER_DIR}")
+
+add_executable(ioprobe tools/ioprobe.cpp)

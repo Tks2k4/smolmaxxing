@@ -1,0 +1,1958 @@
+// inkling-metal engine: forward pass of Inkling-2-Mini on Metal, experts streamed from SSD into a GPU cache.
+// Reference: llama.cpp src/models/inkling2.cpp and inkling2-loop.cpp (graph), src/llama-graph.cpp (MoE, attention).
+// Layer-major batching: a ubatch of T tokens goes through one layer visit before the next, so each expert is read
+// from SSD at most once per visit and applied to all its tokens with one matrix-matrix product.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "engine.h"
+
+#include "ggml.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <cstring>
+#include <fcntl.h>
+#include <list>
+#include <map>
+#include <mutex>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace ink {
+
+// ------------------------------------------------------------------ model constants (checked against the GGUF at load)
+static constexpr int N_EMBD = 2304, N_HEAD = 24, N_HEAD_KV = 8, HEAD_DIM = 128, N_FF = 1152, N_EXPERT = 128, N_USED = 8;
+static constexpr int N_PHYS = 24, CORE_START = 6, CORE_END = 18, N_PASSES = 3, N_SLOT = 48;
+static constexpr int N_REL = 16, N_CONV = 4, BLOCK = 6, N_SWA = 1024;
+static constexpr int KV_W = N_HEAD_KV * HEAD_DIM;            // 1024
+static constexpr int N_Q = N_HEAD * HEAD_DIM;                // 3072
+static constexpr int N_CH = 2 * KV_W + 2 * N_EMBD;           // conv state channels per slot (6656)
+static constexpr int OFF_K = 0, OFF_V = KV_W, OFF_ATTN = 2 * KV_W, OFF_FFN = 2 * KV_W + N_EMBD;
+static constexpr int FC_MUL_MV = 600, FC_MUL_MM = 700;
+static constexpr int ARENA_ROWS = 16;
+
+static inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct Wt {
+    std::string name;
+    ggml_type   type = GGML_TYPE_COUNT;
+    int64_t     ne[4] = {1, 1, 1, 1};
+    size_t      off = 0, nbytes = 0;
+    bool ok() const { return type != GGML_TYPE_COUNT; }
+};
+
+struct ExpertSrc {
+    ggml_type gu_type, dn_type;
+    uint64_t  gu_off, dn_off;
+    size_t    gu_bytes, dn_bytes;
+    std::vector<float> gu_scale, dn_scale;
+    int       group = -1;
+};
+
+struct Group {
+    ggml_type gu_type, dn_type;
+    size_t gu_bytes, dn_bytes, stride;           // stride: gu_bytes + dn_bytes (memory per slot)
+    int n_slots = 0;
+    id<MTLBuffer> gu_bank = nil, dn_bank = nil;  // slot s: gu_bank + s*gu_bytes, dn_bank + s*dn_bytes
+    int next_run = 0;                            // where the next contiguous prefill run starts
+    std::unique_ptr<std::atomic<int>[]> pending; // per slot: reads in flight
+    std::list<int> lru;
+    std::vector<std::list<int>::iterator> pos;
+    std::vector<int64_t> key_of;
+    std::unordered_map<int64_t, int> slot_of;
+};
+
+struct Layer {
+    bool swa = true;
+    Wt attn_norm, q_inp_norm, k_inp_norm, v_inp_norm;
+    Wt wq, wk, wv, wo, wgate, q_clip, sink_proj, rel, rel_bias, rel_clip;
+    Wt k_conv, v_conv, post_conv, ffn_post_conv, k_conv_proj, v_conv_proj;
+    Wt attn_res_query, ffn_res_query, ffn_norm, gate_inp, probs_b;
+    Wt msg_query, ctrl_down[4], ctrl_gain[4], ctrl_forget[4];
+    int extent = N_SWA;
+    ExpertSrc ex;
+};
+
+// ------------------------------------------------------------------ IO pool (persistent threads, F_NOCACHE pread)
+// jobs carry a completion counter; urgent jobs go to the front of the queue, prefetches to the back
+class IOPool {
+public:
+    struct Job { int fd; uint64_t off; size_t len; uint8_t * dst; std::atomic<int> * counter = nullptr; };
+    void start(int n) { for (int i = 0; i < n; ++i) th.emplace_back([this] { run(); }); }
+    ~IOPool() {
+        { std::lock_guard<std::mutex> l(m); quit = true; }
+        cv.notify_all();
+        for (auto & t : th) t.join();
+    }
+    void submit(const Job & j, bool urgent) {
+        { std::lock_guard<std::mutex> l(m); if (urgent) q.push_front(j); else q.push_back(j); }
+        cv.notify_one();
+    }
+    size_t queued() { std::lock_guard<std::mutex> l(m); return q.size(); }
+    void wait(std::atomic<int> * c) {
+        if (c->load() <= 0) return;
+        std::unique_lock<std::mutex> l(m);
+        cv_done.wait(l, [&] { return c->load() <= 0; });
+    }
+    bool run_all(std::vector<Job> & jobs) {
+        if (jobs.empty()) return true;
+        std::atomic<int> c((int) jobs.size());
+        for (auto & j : jobs) { Job x = j; x.counter = &c; submit(x, true); }
+        wait(&c);
+        return !failed;
+    }
+    bool failed = false;
+private:
+    void run() {
+        for (;;) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> l(m);
+                cv.wait(l, [&] { return quit || !q.empty(); });
+                if (quit) return;
+                j = q.front(); q.pop_front();
+            }
+            size_t got = 0;
+            while (got < j.len) {
+                const ssize_t r = pread(j.fd, j.dst + got, j.len - got, (off_t) (j.off + got));
+                if (r <= 0) { failed = true; break; }
+                got += (size_t) r;
+            }
+            { std::lock_guard<std::mutex> l(m); if (j.counter) j.counter->fetch_sub(1); }
+            cv_done.notify_all();
+        }
+    }
+    std::vector<std::thread> th;
+    std::mutex m;
+    std::condition_variable cv, cv_done;
+    std::deque<Job> q;
+    bool quit = false;
+};
+
+// ------------------------------------------------------------------ engine
+struct Engine::Impl {
+    Options opt;
+    DumpFn dump;
+    Stats st;
+    int UB = 256;
+
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLLibrary> lib = nil;
+    std::map<std::string, id<MTLComputePipelineState>> pso;
+    std::string shader_src;
+    std::map<int, std::pair<int, int>> tune;                 // ggml_type -> (nr0, nsg)
+    static const char * nr0_name(ggml_type t) {
+        switch (t) {
+            case GGML_TYPE_Q2_0: return "N_R0_Q2_0";     case GGML_TYPE_NVFP4: return "N_R0_NVFP4";
+            case GGML_TYPE_Q4_0: return "N_R0_Q4_0";
+            case GGML_TYPE_Q4_K: return "N_R0_Q4_K";     case GGML_TYPE_Q5_K: return "N_R0_Q5_K";   case GGML_TYPE_Q6_K: return "N_R0_Q6_K";
+            case GGML_TYPE_Q8_0: return "N_R0_Q8_0";     case GGML_TYPE_IQ1_S: return "N_R0_IQ1_S"; case GGML_TYPE_IQ2_XXS: return "N_R0_IQ2_XXS";
+            case GGML_TYPE_IQ2_XS: return "N_R0_IQ2_XS"; case GGML_TYPE_IQ2_S: return "N_R0_IQ2_S"; case GGML_TYPE_IQ3_XXS: return "N_R0_IQ3_XXS";
+            case GGML_TYPE_IQ4_XS: return "N_R0_IQ4_XS"; default: return nullptr;
+        }
+    }
+    id<MTLLibrary> compile(const std::map<int, int> & nr0, std::string & err) {
+        std::string src = shader_src;
+        for (auto & [t, v] : nr0) {
+            const std::string key = std::string("#define ") + nr0_name((ggml_type) t) + " ";
+            const size_t p = src.find(key);
+            if (p == std::string::npos) continue;
+            const size_t e = src.find('\n', p);
+            src.replace(p, e - p, key + std::to_string(v));
+        }
+        NSError * e = nil;
+        MTLCompileOptions * co = [MTLCompileOptions new];
+        co.preprocessorMacros = @{@"GGML_METAL_EMBED_LIBRARY": @"1"};
+        id<MTLLibrary> l = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:co error:&e];
+        if (!l) err = std::string("shader compile failed: ") + e.localizedDescription.UTF8String;
+        return l;
+    }
+
+    int fd = -1;
+    id<MTLBuffer> res = nil;
+    std::vector<Layer> L;
+    Wt tok_norm, output, output_norm, output_res_query;
+    uint64_t emb_off = 0; size_t emb_row = 0;          // token_embd stays on disk: one row read per token
+    std::unordered_map<int32_t, std::vector<uint8_t>> emb_cache;
+    float eps = 1e-6f, qk_clip = 0, rel_clip = 0, log_alpha = 0, situ_beta = 0, situ_lambda = 0, w_scale = 1, softcap = 0;
+    int log_floor = 8192, rel_extent = 1024, n_vocab_pad = 0, n_vocab = 0, ring = N_SWA;
+    std::vector<Group> groups;
+
+    std::vector<id<MTLBuffer>> kc, vc;
+    id<MTLBuffer> hist = nil;
+    int n_past = 0;
+
+    id<MTLBuffer> b_emb, b_cur, b_inpSA, b_in[3], b_x, b_q, b_k, b_v, b_kpre, b_vpre, b_r, b_sink, b_dk, b_dv, b_att, b_gate,
+                  b_o, b_ffn_inp, b_router, b_ids, b_xg, b_gu, b_h, b_y, b_rows, b_wt, b_rscale, b_src, b_moe, b_msg, b_g, b_gd,
+                  b_gain, b_forget, b_arena, b_idx, b_mixq, b_logits, b_prelude,
+                  b_slot_tbl, b_gu_sc, b_dn_sc, b_probs_b, b_hit_log, b_miss_log,
+                  b_hist_trace, b_u_slots, b_u_rsc, b_u_mask, b_u_count, b_tok_u, b_tok_wt;
+    bool verify_mode = false;
+    int last_verify_pos0 = 0, last_verify_T = 0;
+    IOPool io;
+
+    // ---------------------------------------------------------- metal helpers
+    id<MTLBuffer> buf(size_t bytes) { return [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared]; }
+    id<MTLBuffer> buf_vm(size_t bytes, bool lock) {
+        const size_t pg = getpagesize();
+        bytes = (bytes + pg - 1) / pg * pg;
+        void * p = nullptr;
+        if (posix_memalign(&p, pg, bytes) != 0) return nil;
+        memset(p, 0, bytes);
+        if (lock && opt.mlock) mlock(p, bytes);
+        return [dev newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared deallocator:^(void * ptr, NSUInteger) { free(ptr); }];
+    }
+    id<MTLComputePipelineState> pipe(const std::string & fn, int kind = 0, int nsg = 0, bool bci = false, bool bco = false) {
+        const std::string key = fn + "#" + std::to_string(kind) + "#" + std::to_string(nsg) + "#" + std::to_string(bci) + std::to_string(bco);
+        auto it = pso.find(key);
+        if (it != pso.end()) return it->second;
+        NSError * e = nil;
+        id<MTLFunction> f;
+        NSString * name = [NSString stringWithUTF8String:fn.c_str()];
+        if (kind == 1) {            // ggml mat-vec
+            MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+            int16_t v_nsg = (int16_t) nsg, one = 1; bool v_split = false;
+            [cv setConstantValue:&v_nsg type:MTLDataTypeShort atIndex:FC_MUL_MV + 0];
+            [cv setConstantValue:&one type:MTLDataTypeShort atIndex:FC_MUL_MV + 2];
+            [cv setConstantValue:&one type:MTLDataTypeShort atIndex:FC_MUL_MV + 3];
+            [cv setConstantValue:&one type:MTLDataTypeShort atIndex:FC_MUL_MV + 4];
+            [cv setConstantValue:&v_split type:MTLDataTypeBool atIndex:FC_MUL_MV + 5];
+            f = [lib newFunctionWithName:name constantValues:cv error:&e];
+        } else if (kind == 2) {     // ggml mat-mat
+            MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+            int16_t one = 1;
+            [cv setConstantValue:&bci type:MTLDataTypeBool atIndex:FC_MUL_MM + 0];
+            [cv setConstantValue:&bco type:MTLDataTypeBool atIndex:FC_MUL_MM + 1];
+            for (int i = 2; i <= 5; ++i) [cv setConstantValue:&one type:MTLDataTypeShort atIndex:FC_MUL_MM + i];
+            f = [lib newFunctionWithName:name constantValues:cv error:&e];
+        } else {
+            f = [lib newFunctionWithName:name];
+        }
+        if (!f) { fprintf(stderr, "ink: missing kernel %s %s\n", fn.c_str(), e ? e.localizedDescription.UTF8String : ""); abort(); }
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&e];
+        if (!p) { fprintf(stderr, "ink: pipeline %s: %s\n", fn.c_str(), e.localizedDescription.UTF8String); abort(); }
+        pso[key] = p;
+        return p;
+    }
+
+    struct MV { int nsg, nr0; size_t smem; bool row_grid; std::string suffix; };
+    MV mv_params(ggml_type t, int64_t ne00) {
+        MV p = mv_params_default(t, ne00);
+        auto it = tune.find(t);
+        if (it != tune.end()) {
+            p.nr0 = it->second.first; p.nsg = it->second.second;
+            if (t == GGML_TYPE_Q8_0) p.smem = 32 * 4 * p.nr0;
+        }
+        return p;
+    }
+    MV mv_params_default(ggml_type t, int64_t ne00) {
+        switch (t) {
+            case GGML_TYPE_F32:    return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true, ne00 % 4 == 0 ? "_4" : ""};
+            case GGML_TYPE_F16:    return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true, ne00 % 4 == 0 ? "_4" : ""};
+            case GGML_TYPE_Q8_0:   return {4, 2, 32 * 4 * 2, true, ""};
+            case GGML_TYPE_Q4_0:   return {2, 4, 0, false, ""};
+            case GGML_TYPE_Q2_0:   return {2, 8, 0, false, ""};
+            case GGML_TYPE_NVFP4:  return {2, 2, 0, false, ""};
+            case GGML_TYPE_Q4_K:   return {2, 2, 0, false, ""};
+            case GGML_TYPE_Q5_K:   return {2, 1, 0, false, ""};
+            case GGML_TYPE_Q6_K:   return {2, 2, 0, false, ""};
+            case GGML_TYPE_IQ1_S:  return {2, 4, 0, false, ""};
+            case GGML_TYPE_IQ2_XXS:return {2, 4, 256 * 8 + 128, false, ""};
+            case GGML_TYPE_IQ2_XS: return {2, 4, 512 * 8 + 128, false, ""};
+            case GGML_TYPE_IQ2_S:  return {2, 4, 0, false, ""};
+            case GGML_TYPE_IQ3_XXS:return {2, 4, 256 * 4 + 128, false, ""};
+            case GGML_TYPE_IQ4_XS: return {2, 2, 32 * 4, false, ""};
+            default: fprintf(stderr, "ink: no mat-vec for %s\n", ggml_type_name(t)); abort();
+        }
+    }
+    static size_t pad16(size_t x) { return (x + 15) & ~(size_t) 15; }
+
+    // y[ne01] = W . x[ne00]   (one token)
+    void mv(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01,
+            id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff, id<MTLBuffer> yb, size_t yoff) {
+        MV p = mv_params(t, ne00);
+        struct {
+            int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02, nb03;
+            int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13;
+            int32_t ne0, ne1, nr0; int16_t r2, r3;
+        } a;
+        const size_t row = ggml_row_size(t, ne00);
+        a.ne00 = (int32_t) ne00; a.ne01 = (int32_t) ne01; a.ne02 = 1;
+        a.nb00 = ggml_type_size(t); a.nb01 = row; a.nb02 = row * ne01; a.nb03 = a.nb02;
+        a.ne10 = (int32_t) ne00; a.ne11 = 1; a.ne12 = 1;
+        a.nb10 = 4; a.nb11 = 4 * ne00; a.nb12 = a.nb11; a.nb13 = a.nb11;
+        a.ne0 = (int32_t) ne01; a.ne1 = 1; a.nr0 = p.nr0; a.r2 = 1; a.r3 = 1;
+        [enc setComputePipelineState:pipe(std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + p.suffix, 1, p.nsg)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:wb offset:woff atIndex:1];
+        [enc setBuffer:xb offset:xoff atIndex:2];
+        [enc setBuffer:yb offset:yoff atIndex:3];
+        if (p.smem) [enc setThreadgroupMemoryLength:pad16(p.smem) atIndex:0];
+        const int64_t ng = p.row_grid ? (ne01 + p.nr0 - 1) / p.nr0 : (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
+        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
+    }
+    // Y[T][ne01] = X[T][ne00] . W^T   (T tokens; ggml simdgroup mat-mat, 64x32 tiles)
+    void mm(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01, id<MTLBuffer> wb, size_t woff,
+            id<MTLBuffer> xb, size_t xoff, int T, id<MTLBuffer> yb, size_t yoff) {
+        struct {
+            int32_t ne00, ne02; uint64_t nb01, nb02, nb03;
+            int32_t ne12; uint64_t nb10, nb11, nb12, nb13;
+            int32_t ne0, ne1; int16_t r2, r3;
+        } a;
+        const size_t row = ggml_row_size(t, ne00);
+        a.ne00 = (int32_t) ne00; a.ne02 = 1; a.nb01 = row; a.nb02 = row * ne01; a.nb03 = a.nb02;
+        a.ne12 = 1; a.nb10 = 4; a.nb11 = 4 * ne00; a.nb12 = a.nb11 * T; a.nb13 = a.nb12;
+        a.ne0 = (int32_t) ne01; a.ne1 = T; a.r2 = 1; a.r3 = 1;
+        const bool bci = ne00 % 32 != 0, bco = ne01 % 64 != 0 || T % 32 != 0;
+        [enc setComputePipelineState:pipe(std::string("kernel_mul_mm_") + ggml_type_name(t) + "_f32", 2, 0, bci, bco)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:wb offset:woff atIndex:1];
+        [enc setBuffer:xb offset:xoff atIndex:2];
+        [enc setBuffer:yb offset:yoff atIndex:3];
+        [enc setThreadgroupMemoryLength:(bco ? 8192 : 6144) atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (ne01 + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
+    // ggml mv with ne1 = T (Q4_0 uses fast block_q_n_dot_y batched kernel reading W ONCE!)
+    void mv_batch_ggml(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01,
+                       id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff, int T, id<MTLBuffer> yb, size_t yoff) {
+        if (t == GGML_TYPE_Q4_0 && T <= 4) {
+            struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
+            [enc setComputePipelineState:pipe("ink_mv_q4_0_batch")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:wb offset:woff atIndex:1];
+            [enc setBuffer:xb offset:xoff atIndex:2];
+            [enc setBuffer:yb offset:yoff atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            return;
+        }
+        MV p = mv_params(t, ne00);
+        struct {
+            int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02, nb03;
+            int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13;
+            int32_t ne0, ne1, nr0; int16_t r2, r3;
+        } a;
+        const size_t row = ggml_row_size(t, ne00);
+        a.ne00 = (int32_t) ne00; a.ne01 = (int32_t) ne01; a.ne02 = 1;
+        a.nb00 = ggml_type_size(t); a.nb01 = row; a.nb02 = row * ne01; a.nb03 = a.nb02;
+        a.ne10 = (int32_t) ne00; a.ne11 = T; a.ne12 = 1;
+        a.nb10 = 4; a.nb11 = 4 * ne00; a.nb12 = a.nb11 * T; a.nb13 = a.nb12;
+        a.ne0 = (int32_t) ne01; a.ne1 = T; a.nr0 = p.nr0; a.r2 = 1; a.r3 = 1;
+        [enc setComputePipelineState:pipe(std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + p.suffix, 1, p.nsg)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:wb offset:woff atIndex:1];
+        [enc setBuffer:xb offset:xoff atIndex:2];
+        [enc setBuffer:yb offset:yoff atIndex:3];
+        if (p.smem) [enc setThreadgroupMemoryLength:pad16(p.smem) atIndex:0];
+        const int64_t ng = p.row_grid ? (ne01 + p.nr0 - 1) / p.nr0 : (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
+        [enc dispatchThreadgroups:MTLSizeMake(ng, T, 1) threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
+    }
+    // T == 1: mat-vec, T <= 4: ggml mv with ne1=T, else mat-mat
+    void proj(id<MTLComputeCommandEncoder> enc, const Wt & w, id<MTLBuffer> xb, int T, id<MTLBuffer> yb) {
+        if (T == 1)      mv(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, yb, 0);
+        else if (T <= 4) mv_batch_ggml(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, T, yb, 0);
+        else             mm(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, T, yb, 0);
+    }
+    // decode experts: dst[slot][ne01] = bank[ids[slot]] . src1[slot % ne11]
+    void mv_id(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01, id<MTLBuffer> bank, size_t boff,
+               size_t stride, id<MTLBuffer> x, int ne11, id<MTLBuffer> dst, int n_ids, size_t ids_off = 0) {
+        MV p = mv_params(t, ne00);
+        struct {
+            int32_t nei0, nei1; uint64_t nbi1;
+            int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02;
+            int32_t ne10, ne11, ne12, ne13; uint64_t nb10, nb11, nb12;
+            int32_t ne0, ne1; uint64_t nb1; int32_t nr0;
+        } a;
+        a.nei0 = n_ids; a.nei1 = 1; a.nbi1 = 4 * n_ids;
+        a.ne00 = (int32_t) ne00; a.ne01 = (int32_t) ne01; a.ne02 = 1;
+        a.nb00 = ggml_type_size(t); a.nb01 = ggml_row_size(t, ne00); a.nb02 = stride;
+        a.ne10 = (int32_t) ne00; a.ne11 = ne11; a.ne12 = 1; a.ne13 = 1;
+        a.nb10 = 4; a.nb11 = 4 * ne00; a.nb12 = 4 * ne00 * ne11;
+        a.ne0 = (int32_t) ne01; a.ne1 = n_ids; a.nb1 = 4 * ne01; a.nr0 = p.nr0;
+        [enc setComputePipelineState:pipe(std::string("kernel_mul_mv_id_") + ggml_type_name(t) + "_f32" + p.suffix, 1, p.nsg)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:bank offset:boff atIndex:1];
+        [enc setBuffer:x offset:0 atIndex:2];
+        [enc setBuffer:dst offset:0 atIndex:3];
+        [enc setBuffer:b_ids offset:ids_off atIndex:4];
+        if (p.smem) [enc setThreadgroupMemoryLength:pad16(p.smem) atIndex:0];
+        const int64_t ng = p.row_grid ? (ne01 + p.nr0 - 1) / p.nr0 : (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
+        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, n_ids) threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
+    }
+
+    struct EW { int32_t n; float f0, f1; int32_t i0, i1; };
+    void ew(id<MTLComputeCommandEncoder> enc, const char * fn, EW a, std::initializer_list<id<MTLBuffer>> bufs,
+            std::initializer_list<size_t> offs = {}) {
+        [enc setComputePipelineState:pipe(fn)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        int i = 1; auto o = offs.begin();
+        for (auto b : bufs) { [enc setBuffer:b offset:(o != offs.end() ? *o++ : 0) atIndex:i++]; }
+        [enc dispatchThreads:MTLSizeMake(a.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(a.n, 256), 1, 1)];
+    }
+    void copy(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, int n) {
+        ew(enc, "ink_copy", {n, 0, 0, 0, 0}, {x, y}, {xo, yo});
+    }
+    void rmsnorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, size_t xo, const Wt * w, int w_rows, id<MTLBuffer> out, size_t oo,
+                 int n, int nrows, float e, int o_stride = 0) {
+        struct { int32_t n, nrows; float eps; int32_t has_w, w_rows, o_stride; } a = {n, nrows, e, w ? 1 : 0, w_rows, o_stride};
+        [enc setComputePipelineState:pipe("ink_rmsnorm")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:x offset:xo atIndex:1];
+        [enc setBuffer:(w ? res : x) offset:(w ? w->off : 0) atIndex:2];
+        [enc setBuffer:out offset:oo atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(nrows, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, ((n + 31) / 32) * 32), 1, 1)];
+    }
+    void l2clip(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const Wt * s, int s_rows, int n, int nrows, float t) {
+        struct { int32_t n, nrows; float eps; int32_t has_w, w_rows, o_stride; } a = {n, nrows, t, s ? 1 : 0, s_rows, 0};
+        [enc setComputePipelineState:pipe("ink_l2clip")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:x offset:0 atIndex:1];
+        [enc setBuffer:(s ? res : x) offset:(s ? s->off : 0) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(nrows, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(128, ((n + 31) / 32) * 32), 1, 1)];
+    }
+    void conv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> cur, const Wt & w, id<MTLBuffer> dyn, int n_heads, int slot, int off,
+              int C, int T, id<MTLBuffer> out) {
+        if (verify_mode && b_hist_trace) {
+            struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot; } a =
+                {C, off, n_heads, 1.0f / sqrtf((n_heads ? 2.0f : 1.0f) * N_CONV + 1.0f), T, N_CH, slot, N_SLOT};
+            [enc setComputePipelineState:pipe("ink_conv_trace")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:cur offset:0 atIndex:1];
+            [enc setBuffer:res offset:w.off atIndex:2];
+            [enc setBuffer:(dyn ? dyn : cur) offset:0 atIndex:3];
+            [enc setBuffer:hist offset:0 atIndex:4];
+            [enc setBuffer:out offset:0 atIndex:5];
+            [enc setBuffer:b_hist_trace offset:0 atIndex:6];
+            [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+        struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total; } a =
+            {C, off, n_heads, 1.0f / sqrtf((n_heads ? 2.0f : 1.0f) * N_CONV + 1.0f), T, N_CH};
+        [enc setComputePipelineState:pipe("ink_conv")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:cur offset:0 atIndex:1];
+        [enc setBuffer:res offset:w.off atIndex:2];
+        [enc setBuffer:(dyn ? dyn : cur) offset:0 atIndex:3];
+        [enc setBuffer:hist offset:(size_t) slot * N_CH * 3 * 4 atIndex:4];
+        [enc setBuffer:out offset:0 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    // out[q][T][n] = mix over arena rows idx with queries (qbuf, qoff)
+    void mix(id<MTLComputeCommandEncoder> enc, const std::vector<int> & idx, id<MTLBuffer> qbuf, size_t qoff, int nq, int T,
+             id<MTLBuffer> out, size_t idx_slot) {
+        (void) idx_slot;
+        int32_t ip[16] = {};
+        for (size_t i = 0; i < idx.size(); ++i) ip[i] = idx[i];
+        struct { int32_t n_states, n_embd, n_query; float scale; int32_t T, ub; } a =
+            {(int32_t) idx.size(), N_EMBD, nq, 1.0f / sqrtf((float) N_EMBD), T, UB};
+        [enc setComputePipelineState:pipe("ink_mix")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:b_arena offset:0 atIndex:1];
+        [enc setBytes:ip length:sizeof(ip) atIndex:2];
+        [enc setBuffer:qbuf offset:qoff atIndex:3];
+        [enc setBuffer:out offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(nq, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // ---------------------------------------------------------- loading
+    bool load(std::string & err) {
+        ggml_context * meta = nullptr;
+        gguf_init_params gp = {true, &meta};
+        gguf_context * g = gguf_init_from_file(opt.model.c_str(), gp);
+        if (!g) { err = "cannot read GGUF " + opt.model; return false; }
+        auto u32 = [&](const char * k) { const int64_t i = gguf_find_key(g, k); return i < 0 ? 0u : gguf_get_val_u32(g, i); };
+        auto f32 = [&](const char * k) { const int64_t i = gguf_find_key(g, k); return i < 0 ? 0.0f : gguf_get_val_f32(g, i); };
+        if (u32("inkling2_loop.embedding_length") != N_EMBD || u32("inkling2_loop.block_count") != N_PHYS ||
+            u32("inkling2_loop.expert_count") != N_EXPERT || u32("inkling2_loop.loop.start") != CORE_START ||
+            u32("inkling2_loop.loop.end") != CORE_END || u32("inkling2_loop.loop.count") != N_PASSES) {
+            err = "not an Inkling-2-Mini GGUF (inkling2_loop with the expected shape)"; return false;
+        }
+        eps = f32("inkling2_loop.attention.layer_norm_rms_epsilon");
+        qk_clip = f32("inkling2_loop.attention.qk_clip");
+        rel_clip = f32("inkling2_loop.attention.relative_clip");
+        log_alpha = f32("inkling2_loop.attention.log_scale_alpha");
+        log_floor = (int) u32("inkling2_loop.attention.log_scale_floor");
+        rel_extent = (int) u32("inkling2_loop.attention.relative_extent");
+        situ_beta = f32("inkling2_loop.activation.situ_beta");
+        situ_lambda = f32("inkling2_loop.activation.situ_linear_beta");
+        w_scale = f32("inkling2_loop.expert_weights_scale");
+        softcap = f32("inkling2_loop.final_logit_softcapping");
+        n_vocab_pad = (int) u32("inkling2_loop.vocab_size");
+        n_vocab = (int) u32("inkling2_loop.vocab_size_unpadded");
+        L.resize(N_PHYS);
+        {
+            const bool * pat = (const bool *) gguf_get_arr_data(g, gguf_find_key(g, "inkling2_loop.attention.sliding_window_pattern"));
+            for (int i = 0; i < N_PHYS; ++i) { L[i].swa = pat[i]; L[i].extent = pat[i] ? N_SWA : rel_extent; }
+        }
+        const size_t data_off = gguf_get_data_offset(g);
+        fd = open(opt.model.c_str(), O_RDONLY);
+        if (fd < 0) { err = "cannot open " + opt.model; return false; }
+        fcntl(fd, F_NOCACHE, 1);
+
+        std::map<std::string, Wt> W;
+        size_t total = 0;
+        const bool attn_q4  = getenv("INK_ATTN_Q4")  && atoi(getenv("INK_ATTN_Q4"))  != 0;
+        const bool attn_q4k = getenv("INK_ATTN_Q4K") && atoi(getenv("INK_ATTN_Q4K")) != 0;
+        const bool lm_q4    = getenv("INK_LM_Q4")    && atoi(getenv("INK_LM_Q4"))    != 0;
+        const ggml_type attn_target = attn_q4k ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0;
+        struct Pending { uint64_t off; size_t dst; ggml_type src_t; ggml_type dst_t; size_t src_bytes; int64_t nrows, ncols; int conv; }; // conv: 0=copy, 1=f32->f16, 2=any->dst_t
+        std::vector<Pending> pend;
+        for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+            const std::string name = t->name;
+            const uint64_t foff = data_off + gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
+            if (name == "token_embd.weight") {
+                if (t->type != GGML_TYPE_IQ4_XS) { err = "token_embd must be IQ4_XS"; return false; }
+                emb_off = foff; emb_row = ggml_row_size(t->type, t->ne[0]);
+                continue;
+            }
+            if (name.find("_exps.weight") != std::string::npos) {
+                int il = -1; sscanf(t->name, "blk.%d.", &il);
+                ExpertSrc & e = L[il].ex;
+                const size_t bytes = ggml_row_size(t->type, t->ne[0]) * t->ne[1];
+                if (name.find("gate_up") != std::string::npos) {
+                    if (t->ne[0] != N_EMBD || t->ne[1] != 2 * N_FF || t->ne[2] != N_EXPERT) { err = "unexpected gate_up shape"; return false; }
+                    e.gu_type = t->type; e.gu_bytes = bytes; e.gu_off = foff;
+                } else {
+                    if (t->ne[0] != N_FF || t->ne[1] != N_EMBD || t->ne[2] != N_EXPERT) { err = "unexpected down shape"; return false; }
+                    e.dn_type = t->type; e.dn_bytes = bytes; e.dn_off = foff;
+                }
+                continue;
+            }
+            Wt w; w.name = name; w.type = t->type;
+            for (int d = 0; d < 4; ++d) w.ne[d] = t->ne[d];
+            const size_t src_bytes = ggml_nbytes(t);
+            const bool is_attn_proj = (name.find("attn_q.weight") != std::string::npos || name.find("attn_k.weight") != std::string::npos ||
+                                       name.find("attn_v.weight") != std::string::npos || name.find("attn_output.weight") != std::string::npos ||
+                                       name.find("attn_gate.weight") != std::string::npos || name.find("attn_rel.weight") != std::string::npos);
+            const bool is_ctrl = (name.find("_ctrl_") != std::string::npos && t->type == GGML_TYPE_F32);
+            const bool is_lm   = (name == "output.weight");
+            int conv = 0;
+            ggml_type dst_t = t->type;
+            const int64_t blk_align = attn_target == GGML_TYPE_Q4_K ? 256 : 32;
+            if ((attn_q4 || attn_q4k) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
+                conv = 2; w.type = attn_target; dst_t = attn_target;
+            } else if ((attn_q4 || attn_q4k) && is_ctrl && (t->ne[0] % 32 == 0)) {
+                conv = 2; w.type = GGML_TYPE_Q4_0; dst_t = GGML_TYPE_Q4_0;
+            } else if (lm_q4 && is_lm) {
+                conv = 2; w.type = GGML_TYPE_Q4_0; dst_t = GGML_TYPE_Q4_0;
+            } else if (is_ctrl) {
+                conv = 1; w.type = GGML_TYPE_F16; dst_t = GGML_TYPE_F16;
+            } else if (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) {
+                w.type = GGML_TYPE_F32; dst_t = GGML_TYPE_F32;
+            }
+            w.nbytes = conv == 2 ? ggml_row_size(dst_t, t->ne[0]) * (size_t) t->ne[1]
+                     : (w.type == GGML_TYPE_F32 ? (size_t) ggml_nelements(t) * 4
+                     : (conv == 1 ? (size_t) ggml_nelements(t) * 2 : src_bytes));
+            w.off = total;
+            total += (w.nbytes + 255) & ~(size_t) 255;
+            pend.push_back({foff, w.off, t->type, dst_t, src_bytes, t->ne[1], t->ne[0], conv});
+            W[name] = w;
+        }
+        res = buf_vm(total, true);
+        if (!res) { err = "cannot allocate resident weights"; return false; }
+        {
+            std::vector<IOPool::Job> jobs;
+            for (auto & pd : pend) {
+                if (pd.conv == 2) {
+                    std::vector<uint8_t> raw(pd.src_bytes);
+                    if (pread(fd, raw.data(), pd.src_bytes, (off_t) pd.off) != (ssize_t) pd.src_bytes) { err = "read failed"; return false; }
+                    const size_t ne = (size_t) pd.nrows * pd.ncols;
+                    std::vector<float> tmp(ne);
+                    if (pd.src_t == GGML_TYPE_F32) memcpy(tmp.data(), raw.data(), ne * 4);
+                    else ggml_get_type_traits(pd.src_t)->to_float(raw.data(), tmp.data(), (int64_t) ne);
+                    ggml_quantize_chunk(pd.dst_t, tmp.data(), (uint8_t *) res.contents + pd.dst, 0, pd.nrows, pd.ncols, nullptr);
+                } else if (pd.conv == 1) {
+                    std::vector<float> raw(pd.src_bytes / 4);
+                    if (pread(fd, raw.data(), pd.src_bytes, (off_t) pd.off) != (ssize_t) pd.src_bytes) { err = "read failed"; return false; }
+                    uint16_t * dst = (uint16_t *) ((uint8_t *) res.contents + pd.dst);
+                    for (size_t k = 0; k < raw.size(); ++k) dst[k] = ggml_fp32_to_fp16(raw[k]);
+                } else if (pd.src_t == GGML_TYPE_BF16 || pd.src_t == GGML_TYPE_F16) {
+                    std::vector<uint16_t> raw(pd.src_bytes / 2);
+                    if (pread(fd, raw.data(), pd.src_bytes, (off_t) pd.off) != (ssize_t) pd.src_bytes) { err = "read failed"; return false; }
+                    float * dst = (float *) ((uint8_t *) res.contents + pd.dst);
+                    for (size_t k = 0; k < raw.size(); ++k) {
+                        if (pd.src_t == GGML_TYPE_BF16) { uint32_t u = (uint32_t) raw[k] << 16; memcpy(&dst[k], &u, 4); }
+                        else dst[k] = ggml_fp16_to_fp32(raw[k]);
+                    }
+                } else {
+                    jobs.push_back({fd, pd.off, pd.src_bytes, (uint8_t *) res.contents + pd.dst});
+                }
+            }
+            if (!io.run_all(jobs)) { err = "resident read failed"; return false; }
+        }
+        gguf_free(g);
+        ggml_free(meta);
+
+        auto get = [&](const std::string & n, bool req = true) -> Wt {
+            auto it = W.find(n);
+            if (it == W.end()) { if (req) fprintf(stderr, "ink: missing %s\n", n.c_str()); return Wt(); }
+            return it->second;
+        };
+        auto bn = [](int il, const std::string & s) { return "blk." + std::to_string(il) + "." + s; };
+        tok_norm = get("token_embd_norm.weight");
+        output = get("output.weight"); output_norm = get("output_norm.weight"); output_res_query = get("output_res_query.weight");
+        const char * ctrl[4] = {"q", "k", "v", "ffn"};
+        for (int il = 0; il < N_PHYS; ++il) {
+            Layer & l = L[il];
+            l.wq = get(bn(il, "attn_q.weight")); l.wk = get(bn(il, "attn_k.weight")); l.wv = get(bn(il, "attn_v.weight"));
+            l.wo = get(bn(il, "attn_output.weight")); l.wgate = get(bn(il, "attn_gate.weight"));
+            l.q_clip = get(bn(il, "attn_q_clip.weight")); l.sink_proj = get(bn(il, "attn_sink_proj.weight"));
+            l.rel = get(bn(il, "attn_rel.weight")); l.rel_bias = get(bn(il, "attn_rel_bias.weight")); l.rel_clip = get(bn(il, "attn_rel_clip.weight"));
+            l.k_conv = get(bn(il, "attn_k_conv.weight")); l.v_conv = get(bn(il, "attn_v_conv.weight"));
+            l.post_conv = get(bn(il, "attn_post_conv.weight")); l.ffn_post_conv = get(bn(il, "ffn_post_conv.weight"));
+            if (l.swa) {
+                l.attn_norm = get(bn(il, "attn_norm.weight"));
+            } else {
+                l.q_inp_norm = get(bn(il, "attn_q_inp_norm.weight")); l.k_inp_norm = get(bn(il, "attn_k_inp_norm.weight"));
+                l.v_inp_norm = get(bn(il, "attn_v_inp_norm.weight"));
+                l.k_conv_proj = get(bn(il, "attn_k_conv_proj.weight")); l.v_conv_proj = get(bn(il, "attn_v_conv_proj.weight"));
+            }
+            if (il > 0) l.attn_res_query = get(bn(il, "attn_res_query.weight"));
+            l.ffn_res_query = get(bn(il, "ffn_res_query.weight")); l.ffn_norm = get(bn(il, "ffn_norm.weight"));
+            l.gate_inp = get(bn(il, "ffn_gate_inp.weight")); l.probs_b = get(bn(il, "exp_probs_b.bias"), false);
+            if (il >= CORE_START && il < CORE_END) {
+                l.msg_query = get(bn(il, "loop_msg_query.weight"));
+                for (int c = 0; c < 4; ++c) {
+                    l.ctrl_down[c]   = get(bn(il, std::string("loop_") + ctrl[c] + "_ctrl_down.weight"));
+                    l.ctrl_gain[c]   = get(bn(il, std::string("loop_") + ctrl[c] + "_ctrl_gain.weight"));
+                    l.ctrl_forget[c] = get(bn(il, std::string("loop_") + ctrl[c] + "_ctrl_forget.weight"));
+                }
+            }
+            ExpertSrc & e = l.ex;
+            e.gu_scale.assign(N_EXPERT, 1.0f); e.dn_scale.assign(N_EXPERT, 1.0f);
+            Wt s1 = get(bn(il, "ffn_gate_up_exps.scale"), false), s2 = get(bn(il, "ffn_down_exps.scale"), false);
+            if (s1.ok()) memcpy(e.gu_scale.data(), (uint8_t *) res.contents + s1.off, 4 * N_EXPERT);
+            if (s2.ok()) memcpy(e.dn_scale.data(), (uint8_t *) res.contents + s2.off, 4 * N_EXPERT);
+        }
+        if (opt.verbose) fprintf(stderr, "ink: resident weights %.1f MiB (token_embd stays on disk)\n", total / 1048576.0);
+        return true;
+    }
+
+    bool init_cache(std::string & err) {
+        std::map<std::tuple<int, size_t, int, size_t>, int> gid;
+        std::vector<int> visits;
+        for (int il = 0; il < N_PHYS; ++il) {
+            ExpertSrc & e = L[il].ex;
+            auto key = std::make_tuple((int) e.gu_type, e.gu_bytes, (int) e.dn_type, e.dn_bytes);
+            auto it = gid.find(key);
+            if (it == gid.end()) {
+                Group gr; gr.gu_type = e.gu_type; gr.dn_type = e.dn_type; gr.gu_bytes = e.gu_bytes; gr.dn_bytes = e.dn_bytes;
+                gr.stride = e.gu_bytes + e.dn_bytes;
+                it = gid.emplace(key, (int) groups.size()).first;
+                groups.push_back(std::move(gr)); visits.push_back(0);
+            }
+            e.group = it->second;
+            visits[it->second] += (il >= CORE_START && il < CORE_END) ? N_PASSES : 1;
+        }
+        double wsum = 0;
+        for (size_t i = 0; i < groups.size(); ++i) wsum += (double) visits[i] * groups[i].stride;
+        const size_t budget = opt.cache_mib << 20;
+        size_t used = 0;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            Group & gr = groups[i];
+            gr.n_slots = std::max(N_USED + 1, (int) (budget * (visits[i] * gr.stride / wsum) / gr.stride));
+            gr.gu_bank = buf_vm(gr.n_slots * gr.gu_bytes, true);
+            gr.dn_bank = buf_vm(gr.n_slots * gr.dn_bytes, true);
+            if (!gr.gu_bank || !gr.dn_bank) { err = "cannot allocate the expert cache"; return false; }
+            gr.key_of.assign(gr.n_slots, -1);
+            gr.pending.reset(new std::atomic<int>[gr.n_slots]);
+            for (int s2 = 0; s2 < gr.n_slots; ++s2) gr.pending[s2] = 0;
+            gr.pos.resize(gr.n_slots);
+            for (int s = 0; s < gr.n_slots; ++s) gr.pos[s] = gr.lru.insert(gr.lru.end(), s);
+            used += gr.n_slots * gr.stride;
+            if (opt.verbose) fprintf(stderr, "ink: group %zu %s+%s, %d visits/token, %d slots (%.1f MiB)\n", i,
+                                     ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type), visits[i], gr.n_slots, gr.n_slots * gr.stride / 1048576.0);
+        }
+        if (opt.verbose) fprintf(stderr, "ink: expert cache %.1f MiB\n", used / 1048576.0);
+        return true;
+    }
+
+    bool init(const Options & o, std::string & err) {
+        opt = o;
+        UB = std::max(1, opt.ubatch);
+        ring = N_SWA + UB;
+        io.start(opt.io_threads);
+        dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { err = "no Metal device"; return false; }
+        queue = [dev newCommandQueue];
+        {
+            NSError * e = nil;
+            auto rd = [&](const std::string & p) {
+                NSString * s = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:p.c_str()] encoding:NSUTF8StringEncoding error:&e];
+                return s ? std::string(s.UTF8String) : std::string();
+            };
+            shader_src = rd(opt.shader_dir + "/ggml_mv.metal") + "\n" + rd(opt.shader_dir + "/inkling.metal");
+            if (shader_src.size() < 1000) { err = "cannot read shaders from " + opt.shader_dir; return false; }
+            if (!opt.tuning.empty()) {
+                FILE * tf = fopen(opt.tuning.c_str(), "r");
+                char tn[32]; int a, b;
+                while (tf && fscanf(tf, "%31s %d %d", tn, &a, &b) == 3)
+                    for (int t = 0; t < GGML_TYPE_COUNT; ++t) if (ggml_type_name((ggml_type) t) && std::string(ggml_type_name((ggml_type) t)) == tn) tune[t] = {a, b};
+                if (tf) fclose(tf);
+            }
+            std::map<int, int> nr0; for (auto & [t, v] : tune) nr0[t] = v.first;
+            const double t0 = now_s();
+            lib = compile(nr0, err);
+            if (!lib) return false;
+            if (opt.verbose) fprintf(stderr, "ink: shaders compiled in %.2f s\n", now_s() - t0);
+        }
+        if (!load(err) || !init_cache(err)) return false;
+        for (int il = 0; il < N_SLOT; ++il) {
+            const int phys = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+            const int cells = L[phys].swa ? ring : opt.n_ctx;
+            kc.push_back(buf_vm((size_t) cells * KV_W * 2, false));
+            vc.push_back(buf_vm((size_t) cells * KV_W * 2, false));
+        }
+        hist = buf((size_t) N_SLOT * N_CH * 3 * 4);
+        const size_t T = UB;
+        auto f = [&](size_t n) { return buf(n * 4); };
+        b_emb = buf(T * emb_row);
+        b_cur = f(T * N_EMBD); b_inpSA = f(T * N_EMBD); for (auto & b : b_in) b = f(T * N_EMBD); b_x = f(T * N_EMBD);
+        b_q = f(T * N_Q); b_k = f(T * KV_W); b_v = f(T * KV_W); b_kpre = f(T * KV_W); b_vpre = f(T * KV_W);
+        b_r = f(T * N_REL * N_HEAD); b_sink = f(T * N_HEAD); b_dk = f(T * N_CONV * N_HEAD_KV); b_dv = f(T * N_CONV * N_HEAD_KV);
+        b_att = f(T * N_Q); b_gate = f(T * N_Q); b_o = f(T * N_EMBD); b_ffn_inp = f(T * N_EMBD); b_router = f(T * N_EXPERT);
+        const size_t n_slot_t = std::max<size_t>(T, N_SLOT);
+        b_ids = f(N_SLOT * N_USED); b_xg = f(T * N_USED * N_EMBD); b_gu = f(T * N_USED * 2 * N_FF); b_h = f(T * N_USED * N_FF);
+        b_y = f(T * N_USED * N_EMBD); b_rows = f(n_slot_t * N_USED); b_wt = f(n_slot_t * N_USED); b_rscale = f(n_slot_t * N_USED); b_src = f(T * N_USED);
+        b_moe = f(T * N_EMBD); b_msg = f(4 * T * N_EMBD); b_g = f(T * 2 * N_EMBD); b_gd = f(T * 64);
+        b_gain = f(T * N_EMBD); b_forget = f(T * N_EMBD);
+        b_arena = f((size_t) ARENA_ROWS * T * N_EMBD); b_idx = f(16 * 16); b_mixq = f(4 * T * N_EMBD);
+        b_logits = f(8 * n_vocab_pad); b_prelude = f(T * N_EMBD);
+        b_slot_tbl = f(N_PHYS * N_EXPERT);
+        b_gu_sc = f(N_PHYS * N_EXPERT); b_dn_sc = f(N_PHYS * N_EXPERT); b_probs_b = f(N_PHYS * N_EXPERT);
+        b_hit_log = f(N_SLOT * 8 * N_USED); b_miss_log = f(N_SLOT * 8 * N_USED);
+        b_u_slots = f(N_SLOT * 64); b_u_rsc = f(N_SLOT * 64); b_u_mask = f(N_SLOT * 64); b_u_count = f(N_SLOT);
+        b_tok_u = f(N_SLOT * 8 * N_USED); b_tok_wt = f(N_SLOT * 8 * N_USED);
+        {
+            float * gs = (float *) b_gu_sc.contents, * ds = (float *) b_dn_sc.contents, * pb = (float *) b_probs_b.contents;
+            for (int il = 0; il < N_PHYS; ++il) {
+                memcpy(gs + il * N_EXPERT, L[il].ex.gu_scale.data(), N_EXPERT * 4);
+                memcpy(ds + il * N_EXPERT, L[il].ex.dn_scale.data(), N_EXPERT * 4);
+                if (L[il].probs_b.ok()) memcpy(pb + il * N_EXPERT, (uint8_t *) res.contents + L[il].probs_b.off, N_EXPERT * 4);
+                else memset(pb + il * N_EXPERT, 0, N_EXPERT * 4);
+            }
+            int32_t * tbl = (int32_t *) b_slot_tbl.contents;
+            for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
+        }
+        reset();
+        return true;
+    }
+
+    void reset() { n_past = 0; memset(hist.contents, 0, hist.length); }
+
+    // ---------------------------------------------------------- expert cache
+    // picks a slot to (re)fill: least recently used, not pinned, no read in flight
+    int victim(Group & gr, const std::vector<char> & pinned) {
+        for (int s2 : gr.lru) if (!pinned[s2] && gr.pending[s2].load() == 0) return s2;
+        for (int s2 : gr.lru) if (!pinned[s2]) { io.wait(&gr.pending[s2]); return s2; }
+        abort();
+    }
+    void assign(Group & gr, const ExpertSrc & e, int s2, int64_t key, int ex, bool urgent) {
+        if (gr.key_of[s2] >= 0) gr.slot_of.erase(gr.key_of[s2]);
+        gr.key_of[s2] = key; gr.slot_of[key] = s2;
+        gr.pending[s2] += 2;
+        io.submit({fd, e.gu_off + (uint64_t) ex * e.gu_bytes, e.gu_bytes, (uint8_t *) gr.gu_bank.contents + (size_t) s2 * gr.gu_bytes, &gr.pending[s2]}, urgent);
+        io.submit({fd, e.dn_off + (uint64_t) ex * e.dn_bytes, e.dn_bytes, (uint8_t *) gr.dn_bank.contents + (size_t) s2 * gr.dn_bytes, &gr.pending[s2]}, urgent);
+        st.bytes_read += e.gu_bytes + e.dn_bytes;
+    }
+    // makes experts ex[0..n) of physical layer il resident (waits for reads in flight); writes their slots
+    void fetch(int il, const int * ex, int n, int32_t * slots) {
+        ExpertSrc & e = L[il].ex;
+        Group & gr = groups[e.group];
+        std::vector<char> pinned(gr.n_slots, 0);
+        for (int i = 0; i < n; ++i) {
+            const int64_t key = (int64_t) il * N_EXPERT + ex[i];
+            auto it = gr.slot_of.find(key);
+            int s2;
+            if (it != gr.slot_of.end()) {
+                s2 = it->second;
+                if (gr.pending[s2].load() > 0) st.pf_inflight++;
+                else st.hits++;
+            } else {
+                s2 = victim(gr, pinned);
+                assign(gr, e, s2, key, ex[i], true);
+                st.misses++;
+            }
+            pinned[s2] = 1;
+            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s2]);
+            slots[i] = s2;
+        }
+        const double t0 = now_s();
+        for (int i = 0; i < n; ++i) io.wait(&gr.pending[slots[i]]);
+        st.t_read += now_s() - t0;
+        if (io.failed) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
+        cur_pins.assign(slots, slots + n); cur_group = e.group;
+    }
+    // speculative reads for experts likely needed soon; never evicts the slots of the visit in flight
+    void prefetch(int il, const int * ex, int n) {
+        ExpertSrc & e = L[il].ex;
+        Group & gr = groups[e.group];
+        std::vector<char> pinned(gr.n_slots, 0);
+        if (cur_group == e.group) for (int s2 : cur_pins) pinned[s2] = 1;
+        for (int i = 0; i < n; ++i) {
+            const int64_t key = (int64_t) il * N_EXPERT + ex[i];
+            if (gr.slot_of.count(key)) continue;
+            const int s2 = victim(gr, pinned);
+            pinned[s2] = 1;
+            assign(gr, e, s2, key, ex[i], false);
+            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s2]);   // treat as recently used so it survives until used
+            st.pf_issued++;
+        }
+    }
+    std::vector<int> cur_pins; int cur_group = -1;
+
+    // prefill: async layer-ahead prefetch of all missing experts for physical layer np while GPU runs previous layer's mm()
+    void prefetch_layer_prefill(int np) {
+        if (np < 0) return;
+        ExpertSrc & e = L[np].ex;
+        Group & gr = groups[e.group];
+        // Safe only if different group from currently executing GPU layer, OR group has >= 256 slots so we never evict pinned slots
+        if (cur_group == e.group && gr.n_slots < 256) return;
+        std::vector<char> pinned(gr.n_slots, 0);
+        if (cur_group == e.group) for (int s2 : cur_pins) pinned[s2] = 1;
+        for (int ex = 0; ex < N_EXPERT; ++ex) {
+            const int64_t key = (int64_t) np * N_EXPERT + ex;
+            auto it = gr.slot_of.find(key);
+            if (it != gr.slot_of.end()) { pinned[it->second] = 1; continue; }
+            int s = gr.next_run, tries = 0;
+            while ((pinned[s % gr.n_slots] || gr.pending[s % gr.n_slots].load() > 0) && tries < gr.n_slots) { ++s; ++tries; }
+            if (tries >= gr.n_slots) break;
+            const int slot = s % gr.n_slots;
+            gr.next_run = (slot + 1) % gr.n_slots;
+            pinned[slot] = 1;
+            assign(gr, e, slot, key, ex, false);
+            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slot]);
+            st.pf_issued++;
+        }
+    }
+
+    // prefill: experts ex[0..n) (ascending). Cached experts stay where they are; misses go to consecutive free slots
+    // from a rotating pointer, so runs of consecutive missing ids become big sequential reads.
+    void fetch_contig(int il, const int * ex, int n, int32_t * slots) {
+        ExpertSrc & e = L[il].ex;
+        Group & gr = groups[e.group];
+        std::vector<char> pinned(gr.n_slots, 0);
+        std::vector<int> miss;
+        for (int i = 0; i < n; ++i) {
+            auto it = gr.slot_of.find((int64_t) il * N_EXPERT + ex[i]);
+            if (it != gr.slot_of.end()) {
+                slots[i] = it->second; pinned[it->second] = 1;
+                if (gr.pending[it->second].load() > 0) st.pf_inflight++; else st.hits++;
+            } else { slots[i] = -1; miss.push_back(i); }
+        }
+        std::vector<IOPool::Job> jobs;
+        const size_t piece = getenv("INK_PIECE_KB") ? (size_t) atoi(getenv("INK_PIECE_KB")) << 10 : 1u << 20;
+        auto add = [&](uint64_t off, size_t len, uint8_t * dst) {
+            for (size_t d = 0; d < len; d += piece) jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d});
+        };
+        int s = gr.next_run, prev_i = -1, prev_s = -1, run_i = -1, run_s = -1, run_n = 0;
+        auto flush = [&]() {
+            if (run_n == 0) return;
+            add(e.gu_off + (uint64_t) ex[run_i] * e.gu_bytes, run_n * e.gu_bytes, (uint8_t *) gr.gu_bank.contents + (size_t) run_s * gr.gu_bytes);
+            add(e.dn_off + (uint64_t) ex[run_i] * e.dn_bytes, run_n * e.dn_bytes, (uint8_t *) gr.dn_bank.contents + (size_t) run_s * gr.dn_bytes);
+            run_n = 0;
+        };
+        for (int i : miss) {
+            while (pinned[s % gr.n_slots]) ++s;
+            const int slot = s % gr.n_slots;
+            ++s;
+            if (gr.pending[slot].load() > 0) io.wait(&gr.pending[slot]);
+            const int64_t key = (int64_t) il * N_EXPERT + ex[i];
+            if (gr.key_of[slot] >= 0) gr.slot_of.erase(gr.key_of[slot]);
+            gr.key_of[slot] = key; gr.slot_of[key] = slot;
+            pinned[slot] = 1;
+            slots[i] = slot;
+            st.misses++; st.bytes_read += gr.stride;
+            const bool cont = run_n > 0 && ex[i] == ex[prev_i] + 1 && slot == prev_s + 1;
+            if (!cont) { flush(); run_i = i; run_s = slot; }
+            run_n++;
+            prev_i = i; prev_s = slot;
+        }
+        flush();
+        gr.next_run = s % gr.n_slots;
+        for (int i = 0; i < n; ++i) gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slots[i]]);
+        const double t0 = now_s();
+        if (!io.run_all(jobs)) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
+        for (int i = 0; i < n; ++i) io.wait(&gr.pending[slots[i]]);
+        st.t_read += now_s() - t0;
+        cur_pins.assign(slots, slots + n); cur_group = e.group;
+    }
+
+    // ---------------------------------------------------------- command buffers
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nil;
+    bool use_concurrent = !getenv("INK_SERIAL") || atoi(getenv("INK_SERIAL")) == 0;
+    void begin() {
+        cb = [queue commandBuffer];
+        enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                             : [cb computeCommandEncoder];
+    }
+    void bar() { if (use_concurrent && enc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+    void end_wait() {
+        [enc endEncoding]; [cb commit];
+        const double t0 = now_s();
+        [cb waitUntilCompleted];
+        st.t_wait += now_s() - t0;
+        st.t_gpu += cb.GPUEndTime - cb.GPUStartTime;
+        if (prof) { prof_t[prof_cur] += cb.GPUEndTime - cb.GPUStartTime; prof_cur = "start"; }
+        st.n_cb++;
+        enc = nil; cb = nil;
+    }
+    bool prof = getenv("INK_PROF") != nullptr;
+    bool pg_study = getenv("INK_PREGATE_STUDY") != nullptr;
+    int pg_K = getenv("INK_PREGATE_K") ? atoi(getenv("INK_PREGATE_K")) : 12;
+    // lossy (off by default): skip a non-resident expert whose routing-weight share is below defer_tau; it is read in
+    // the background for later tokens and the kept experts are renormalized. defer_tau >= 1 skips every miss.
+    int topk = getenv("INK_TOPK") ? std::max(1, std::min(N_USED, atoi(getenv("INK_TOPK")))) : N_USED;   // lossy if < 8
+    int n_passes = getenv("INK_PASSES") ? std::max(1, std::min(N_PASSES, atoi(getenv("INK_PASSES")))) : N_PASSES;
+    float defer_tau = getenv("INK_DEFER") ? (float) atof(getenv("INK_DEFER")) : 0.0f;
+    float cache_prior = getenv("INK_CACHE_PRIOR") ? (float) atof(getenv("INK_CACHE_PRIOR")) : 0.0f;
+    float prob_tau = getenv("INK_PROB_TAU") ? (float) atof(getenv("INK_PROB_TAU")) : 0.0f;
+    int   min_k    = getenv("INK_MIN_K")    ? atoi(getenv("INK_MIN_K")) : 4;
+    bool fused_moe = !getenv("INK_FUSED_MOE") || atoi(getenv("INK_FUSED_MOE")) != 0;
+    bool fused_dn = getenv("INK_FUSED_DN") && atoi(getenv("INK_FUSED_DN")) != 0;
+    bool gpu_route = getenv("INK_GPU_ROUTE") && atoi(getenv("INK_GPU_ROUTE")) != 0;
+    bool gpu_route_active = false;
+    size_t defer_queue_max = getenv("INK_DEFER_Q") ? (size_t) atoi(getenv("INK_DEFER_Q")) : 48;
+    int pf_K = getenv("INK_PREFETCH_K") ? atoi(getenv("INK_PREFETCH_K")) : 0;   // rejected on this SSD: see PLAN.md
+    std::vector<int> pg_pred;            // predicted experts for the next visit (physical layer pg_layer)
+    int pg_layer = -1;
+    uint64_t pg_miss = 0, pg_miss_caught = 0, pg_pred_n = 0, pg_pred_used = 0, pg_pred_uncached = 0;
+    bool seq_prefill = !getenv("INK_SEQ") || atoi(getenv("INK_SEQ")) != 0;
+    const char * prof_cur = "start";
+    std::map<std::string, double> prof_t;
+    void tag(const char * name) {
+        if (!prof || !enc) return;
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        prof_t[prof_cur] += cb.GPUEndTime - cb.GPUStartTime;
+        prof_cur = name;
+        begin();
+    }
+    void prof_report() {
+        double tot = 0; for (auto & [k, v] : prof_t) tot += v;
+        std::vector<std::pair<double, std::string>> v; for (auto & [k, t] : prof_t) v.push_back({t, k});
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "profile (GPU time, %.1f ms total):\n", tot * 1e3);
+        for (auto & [t, k] : v) fprintf(stderr, "  %-14s %8.2f ms  %5.1f%%\n", k.c_str(), t * 1e3, 100 * t / tot);
+        prof_t.clear();
+    }
+    void dumpbuf(const std::string & name, id<MTLBuffer> b, size_t n, size_t off = 0) {
+        if (dump) dump(name, (const float *) ((uint8_t *) b.contents + off), n);
+    }
+    void sync_dump() { end_wait(); begin(); }
+
+    int arena_n = 0;
+    static constexpr int ARENA_TMP = 0;                  // row 0 holds the temporary norm(cur) of each mix
+    int arena_add(id<MTLBuffer> x, int T, int row = -1) {
+        const int r = row >= 0 ? row : arena_n++;
+        if (r >= ARENA_ROWS) { fprintf(stderr, "ink: arena overflow\n"); abort(); }
+        rmsnorm(enc, x, 0, nullptr, 0, b_arena, (size_t) r * UB * N_EMBD * 4, N_EMBD, T, 1e-6f);
+        return r;
+    }
+
+    // loop control: x = x - tanh(forget)*x + tanh(gain)*message[c]
+    void control(const Layer & l, int c, id<MTLBuffer> xb, int T) {
+        const size_t msg_off = (size_t) c * T * N_EMBD * 4;
+        rmsnorm(enc, xb, 0, nullptr, 0, b_g, 0, N_EMBD, T, 1e-6f, 2 * N_EMBD);
+        rmsnorm(enc, b_msg, msg_off, nullptr, 0, b_g, N_EMBD * 4, N_EMBD, T, 1e-6f, 2 * N_EMBD);
+        bar();
+        proj(enc, l.ctrl_down[c], b_g, T, b_gd);
+        bar();
+        proj(enc, l.ctrl_gain[c], b_gd, T, b_gain);
+        proj(enc, l.ctrl_forget[c], b_gd, T, b_forget);
+        bar();
+        EW a = {T * N_EMBD, 0, 0, 0, 0};
+        [enc setComputePipelineState:pipe("ink_control_mix")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:xb offset:0 atIndex:1]; [enc setBuffer:b_msg offset:msg_off atIndex:2];
+        [enc setBuffer:b_gain offset:0 atIndex:3]; [enc setBuffer:b_forget offset:0 atIndex:4]; [enc setBuffer:xb offset:0 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(a.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+    }
+
+    // ---------------------------------------------------------- one layer visit for T tokens at positions pos0..pos0+T-1
+    void layer(int il, int ip, int T, std::vector<int> & blocks, const std::vector<int> * bank, int bank_out) {
+        const Layer & l = L[ip];
+        const bool swa = l.swa, loop = bank != nullptr;
+        const int pos0 = n_past;
+        const std::string sfx = "-" + std::to_string(il);
+        const size_t row = (size_t) T * N_EMBD;
+        id<MTLBuffer> in[3] = {b_in[0], b_in[1], b_in[2]};
+
+        tag("mix_in");
+        copy(enc, b_cur, 0, b_inpSA, 0, (int) row);
+        if (l.attn_res_query.ok()) {
+            std::vector<int> stt = blocks; stt.push_back(arena_add(b_cur, T, ARENA_TMP));
+            bar();
+            const int nq = (int) l.attn_res_query.ne[1];
+            mix(enc, stt, res, l.attn_res_query.off, nq, T, b_mixq, 0);
+            bar();
+            for (int j = 0; j < 3; ++j) copy(enc, b_mixq, (size_t) (swa ? 0 : j) * row * 4, in[j], 0, (int) row);
+        } else {
+            for (int j = 0; j < 3; ++j) copy(enc, b_cur, 0, in[j], 0, (int) row);
+        }
+        bar();
+        tag("loop_ctrl");
+        if (loop) {
+            std::vector<int> stt = *bank; stt.push_back(bank_out);
+            mix(enc, stt, res, l.msg_query.off, 4, T, b_msg, 1);
+            bar();
+            for (int j = 0; j < 3; ++j) control(l, j, in[j], T);
+        }
+        tag("norms");
+        if (swa) {
+            for (int j = 0; j < (loop ? 3 : 1); ++j) rmsnorm(enc, in[j], 0, &l.attn_norm, 1, in[j], 0, N_EMBD, T, eps);
+            if (!loop) { in[1] = in[0]; in[2] = in[0]; }
+        } else {
+            rmsnorm(enc, in[0], 0, &l.q_inp_norm, 1, in[0], 0, N_EMBD, T, eps);
+            rmsnorm(enc, in[1], 0, &l.k_inp_norm, 1, in[1], 0, N_EMBD, T, eps);
+            rmsnorm(enc, in[2], 0, &l.v_inp_norm, 1, in[2], 0, N_EMBD, T, eps);
+        }
+        bar();
+        tag("qkv_proj");
+        proj(enc, l.wq, in[0], T, b_q);
+        proj(enc, l.wk, in[1], T, b_kpre);
+        proj(enc, l.wv, in[2], T, b_vpre);
+        proj(enc, l.rel, in[0], T, b_r);
+        proj(enc, l.sink_proj, in[0], T, b_sink);
+        proj(enc, l.wgate, in[0], T, b_gate);
+        if (!swa) { proj(enc, l.k_conv_proj, in[1], T, b_dk); proj(enc, l.v_conv_proj, in[2], T, b_dv); }
+        bar();
+        tag("conv_kv");
+        conv(enc, b_kpre, l.k_conv, swa ? nil : b_dk, swa ? 0 : N_HEAD_KV, il, OFF_K, KV_W, T, b_k);
+        conv(enc, b_vpre, l.v_conv, swa ? nil : b_dv, swa ? 0 : N_HEAD_KV, il, OFF_V, KV_W, T, b_v);
+        bar();
+        tag("clip_norm");
+        l2clip(enc, b_q, &l.q_clip, N_HEAD, HEAD_DIM, T * N_HEAD, qk_clip);
+        l2clip(enc, b_k, nullptr, 0, HEAD_DIM, T * N_HEAD_KV, qk_clip);
+        rmsnorm(enc, b_v, 0, nullptr, 0, b_v, 0, HEAD_DIM, T * N_HEAD_KV, eps);
+        l2clip(enc, b_r, &l.rel_clip, N_HEAD, N_REL, T * N_HEAD, rel_clip);
+        bar();
+        if (!swa) {
+            ew(enc, "ink_scale_tau", {T * N_Q, log_alpha, (float) pos0, N_Q, log_floor}, {b_q});
+            ew(enc, "ink_scale_tau", {T * N_REL * N_HEAD, log_alpha, (float) pos0, N_REL * N_HEAD, log_floor}, {b_r});
+            bar();
+        }
+        tag("kv_store");
+        const int rg = swa ? ring : 0;
+        {
+            struct { int32_t width, cell0, ring, T; } a = {KV_W, swa ? pos0 % ring : pos0, rg, T};
+            [enc setComputePipelineState:pipe("ink_kv_store")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
+            [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(KV_W, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        {
+            const int last = pos0 + T - 1;
+            struct { int32_t n_head, n_kv_heads, head_dim, n_rel, pos0, last, n_cells, ring, window, extent; float scale; } a =
+                {N_HEAD, N_HEAD_KV, HEAD_DIM, N_REL, pos0, last, swa ? std::min(last + 1, ring) : last + 1, rg,
+                 swa ? N_SWA : 0, l.extent, 1.0f / sqrtf((float) HEAD_DIM)};
+        tag("attention");
+            [enc setComputePipelineState:pipe("ink_attn")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_q offset:0 atIndex:1];
+            [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
+            [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
+            [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
+        bar();
+        tag("attn_out");
+        ew(enc, "ink_gate_sigmoid", {T * N_Q, 0, 0, 0, 0}, {b_att, b_gate});
+        bar();
+        proj(enc, l.wo, b_att, T, b_o);
+        bar();
+        conv(enc, b_o, l.post_conv, nil, 0, il, OFF_ATTN, N_EMBD, T, b_o);
+        bar();
+        if (dump) {
+            sync_dump();
+            dumpbuf("Qcur" + sfx, b_q, T * N_Q); dumpbuf("Kcur" + sfx, b_k, T * KV_W); dumpbuf("Vcur" + sfx, b_v, T * KV_W);
+            dumpbuf("Rcur" + sfx, b_r, T * N_REL * N_HEAD); dumpbuf("attn_out" + sfx, b_o, row);
+        }
+        tag("residual");
+        if (ip % BLOCK == 0) {
+            blocks.push_back(arena_add(b_inpSA, T));
+            copy(enc, b_o, 0, b_cur, 0, (int) row);
+        } else {
+            ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_inpSA, b_o, b_cur});
+        }
+        bar();
+        copy(enc, b_cur, 0, b_ffn_inp, 0, (int) row);
+        tag("mix_ffn");
+        {
+            std::vector<int> stt = blocks; stt.push_back(arena_add(b_cur, T, ARENA_TMP));
+            bar();
+            mix(enc, stt, res, l.ffn_res_query.off, 1, T, b_x, 2);
+            bar();
+        }
+        if (loop) control(l, 3, b_x, T);
+        rmsnorm(enc, b_x, 0, &l.ffn_norm, 1, b_x, 0, N_EMBD, T, eps);
+        bar();
+        tag("router");
+        proj(enc, l.gate_inp, b_x, T, b_router);
+        if (gpu_route_active) {
+            bar();
+            if (T == 1) moe_gpu(l, il, ip);
+            else        moe_gpu_batch(l, il, ip, T);
+        } else {
+            end_wait();
+            if (dump) dumpbuf("ffn_inp" + sfx, b_ffn_inp, row);
+            moe(l, il, T);
+        }
+        if (dump) {
+            sync_dump(); dumpbuf("moe_raw" + sfx, b_moe, row);
+        }
+
+        tag("ffn_post");
+        conv(enc, b_moe, l.ffn_post_conv, nil, 0, il, OFF_FFN, N_EMBD, T, b_moe);
+        bar();
+        ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_ffn_inp, b_moe, b_cur});
+        bar();
+        if (dump) { sync_dump(); dumpbuf("ffn_out" + sfx, b_moe, row); dumpbuf("l_out" + sfx, b_cur, row); }
+    }
+
+    // routing on the CPU, experts on the GPU; leaves an open command buffer with b_moe being written
+    // next visit's physical layer after slot il
+    int next_phys(int il) const {
+        static const int order[N_SLOT] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,18,19,20,21,22,23};
+        for (int i = 0; i + 1 < N_SLOT; ++i) if (order[i] == il) { const int n = order[i + 1]; return n < N_PHYS ? n : CORE_START + (n - N_PHYS) % (CORE_END - CORE_START); }
+        return -1;
+    }
+    void pregate_study(const Layer & l, int il, const std::vector<int> & top) {
+        const int ip = &l - L.data();
+        Group & gr = groups[l.ex.group];
+        // score the prediction made at the previous visit against this visit's actual routing
+        if (pg_layer == ip && !pg_pred.empty()) {
+            std::vector<char> pred(N_EXPERT, 0);
+            for (int x : pg_pred) pred[x] = 1;
+            for (int k = 0; k < N_USED; ++k) {
+                const bool cached = gr.slot_of.count((int64_t) ip * N_EXPERT + top[k]) > 0;
+                if (!cached) { pg_miss++; pg_miss_caught += pred[top[k]]; }
+            }
+            for (int x : pg_pred) {
+                pg_pred_n++;
+                bool used = false; for (int k = 0; k < N_USED; ++k) used |= top[k] == x;
+                pg_pred_used += used;
+                pg_pred_uncached += gr.slot_of.count((int64_t) ip * N_EXPERT + x) == 0;
+            }
+        }
+        const int np = next_phys(il);
+        pg_layer = np;
+        pg_pred = predict(np, pg_K);
+    }
+    // the next visit's likely experts: its router applied to this visit's normalized FFN input (b_x)
+    std::vector<int> predict(int np, int K) {
+        if (np < 0) return {};
+        const Wt & w = L[np].gate_inp;
+        const float * W = (const float *) ((uint8_t *) res.contents + w.off);
+        const float * x = (const float *) b_x.contents;
+        const float * bias = L[np].probs_b.ok() ? (const float *) ((uint8_t *) res.contents + L[np].probs_b.off) : nullptr;
+        float sel[N_EXPERT]; int order[N_EXPERT];
+        for (int ex = 0; ex < N_EXPERT; ++ex) {
+            float d = 0; const float * row = W + (size_t) ex * N_EMBD;
+            for (int i = 0; i < N_EMBD; ++i) d += row[i] * x[i];
+            sel[ex] = 1.0f / (1.0f + expf(-d)) + (bias ? bias[ex] : 0.0f); order[ex] = ex;
+        }
+        std::partial_sort(order, order + K, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
+        return std::vector<int>(order, order + K);
+    }
+    void pregate_report() {
+        if (!pg_study) return;
+        fprintf(stderr, "pregate K=%d: next-visit misses caught %llu/%llu = %.1f%%; predictions used %.1f%%, uncached %.1f%% (avg %.2f reads/visit)\n", pg_K,
+                (unsigned long long) pg_miss_caught, (unsigned long long) pg_miss, 100.0 * pg_miss_caught / std::max<uint64_t>(1, pg_miss),
+                100.0 * pg_pred_used / std::max<uint64_t>(1, pg_pred_n), 100.0 * pg_pred_uncached / std::max<uint64_t>(1, pg_pred_n),
+                (double) pg_pred_uncached / std::max<uint64_t>(1, pg_pred_n / pg_K));
+    }
+
+    static const char * gu_situ_kernel(ggml_type t) {
+        switch (t) {
+            case GGML_TYPE_IQ2_XS:  return "ink_moe_gu_situ_iq2_xs";
+            case GGML_TYPE_IQ2_S:   return "ink_moe_gu_situ_iq2_s";
+            case GGML_TYPE_IQ1_S:   return "ink_moe_gu_situ_iq1_s";
+            default: return nullptr;
+        }
+    }
+    void moe_gu_situ(id<MTLComputeCommandEncoder> e, const Group & gr, id<MTLBuffer> xb, int n_active, size_t off = 0) {
+        if (n_active <= 0) return;
+        struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; } a =
+            {N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda};
+        [e setComputePipelineState:pipe(gu_situ_kernel(gr.gu_type))];
+        [e setBytes:&a length:sizeof(a) atIndex:0];
+        [e setBuffer:gr.gu_bank offset:0 atIndex:1];
+        [e setBuffer:xb offset:0 atIndex:2];
+        [e setBuffer:b_ids offset:off atIndex:3];
+        [e setBuffer:b_rscale offset:off atIndex:4];
+        [e setBuffer:b_h offset:0 atIndex:5];
+        if (gr.gu_type == GGML_TYPE_IQ2_XXS) {
+            [e setThreadgroupMemoryLength:pad16(256 * 8 + 128) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake((N_FF + 15) / 16, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (gr.gu_type == GGML_TYPE_IQ2_XS) {
+            [e setThreadgroupMemoryLength:pad16(512 * 8 + 128) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake((N_FF + 15) / 16, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else {
+            [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        }
+    }
+    void sync_slot_table() {
+        int32_t * tbl = (int32_t *) b_slot_tbl.contents;
+        for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
+        for (auto & gr : groups) {
+            for (int s = 0; s < gr.n_slots; ++s) {
+                if (gr.key_of[s] >= 0 && gr.pending[s].load() == 0) tbl[gr.key_of[s]] = s;
+            }
+        }
+    }
+    void moe_gpu(const Layer & l, int il, int ip) {
+        const ExpertSrc & e = l.ex;
+        const Group & gr = groups[e.group];
+        const size_t off = (size_t) il * N_USED * 4;
+        {
+            struct { int32_t ip, topk, n_used; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, cache_prior, w_scale, prob_tau, min_k};
+            [enc setComputePipelineState:pipe("ink_gpu_route")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_router offset:0 atIndex:1];
+            [enc setBuffer:b_probs_b offset:0 atIndex:2];
+            [enc setBuffer:b_slot_tbl offset:0 atIndex:3];
+            [enc setBuffer:b_gu_sc offset:0 atIndex:4];
+            [enc setBuffer:b_dn_sc offset:0 atIndex:5];
+            [enc setBuffer:b_ids offset:off atIndex:6];
+            [enc setBuffer:b_wt offset:off atIndex:7];
+            [enc setBuffer:b_rscale offset:off atIndex:8];
+            [enc setBuffer:b_rows offset:off atIndex:9];
+            [enc setBuffer:b_hit_log offset:off atIndex:10];
+            [enc setBuffer:b_miss_log offset:off atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        bar();
+        tag("experts");
+        if (fused_moe && gu_situ_kernel(gr.gu_type)) {
+            moe_gu_situ(enc, gr, b_x, topk, off);
+        } else {
+            mv_id(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu, topk, off);
+            bar();
+            struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, topk, situ_beta, situ_lambda};
+            [enc setComputePipelineState:pipe("ink_situ")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_gu offset:0 atIndex:1];
+            [enc setBuffer:b_rscale offset:off atIndex:2];
+            [enc setBuffer:b_h offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(N_FF, topk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h, topk, b_y, topk, off);
+        bar();
+        {
+            struct { int32_t n, k, T; } a = {N_EMBD, topk, 1};
+            [enc setComputePipelineState:pipe("ink_moe_reduce")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_y offset:0 atIndex:1];
+            [enc setBuffer:b_wt offset:off atIndex:2];
+            [enc setBuffer:b_rows offset:off atIndex:3];
+            [enc setBuffer:b_moe offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+    }
+    static const char * gu_situ_batch_kernel(ggml_type t) {
+        switch (t) {
+            case GGML_TYPE_IQ2_XXS: return "ink_moe_gu_situ_batch_iq2_xxs";
+            case GGML_TYPE_IQ2_XS:  return "ink_moe_gu_situ_batch_iq2_xs";
+            case GGML_TYPE_IQ2_S:   return "ink_moe_gu_situ_batch_iq2_s";
+            case GGML_TYPE_IQ1_S:   return "ink_moe_gu_situ_batch_iq1_s";
+            default: return nullptr;
+        }
+    }
+    void moe_gpu_batch(const Layer & l, int il, int ip, int T) {
+        const ExpertSrc & e = l.ex;
+        const Group & gr = groups[e.group];
+        const size_t u_off = (size_t) il * 64 * 4;
+        const size_t c_off = (size_t) il * 4;
+        const size_t t_off = (size_t) il * 8 * N_USED * 4;
+        {
+            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale; } a = {ip, topk, N_USED, T, cache_prior, w_scale};
+            [enc setComputePipelineState:pipe("ink_gpu_route_batch")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_router offset:0 atIndex:1];
+            [enc setBuffer:b_probs_b offset:0 atIndex:2];
+            [enc setBuffer:b_slot_tbl offset:0 atIndex:3];
+            [enc setBuffer:b_gu_sc offset:0 atIndex:4];
+            [enc setBuffer:b_dn_sc offset:0 atIndex:5];
+            [enc setBuffer:b_u_slots offset:u_off atIndex:6];
+            [enc setBuffer:b_u_rsc offset:u_off atIndex:7];
+            [enc setBuffer:b_u_mask offset:u_off atIndex:8];
+            [enc setBuffer:b_u_count offset:c_off atIndex:9];
+            [enc setBuffer:b_tok_u offset:t_off atIndex:10];
+            [enc setBuffer:b_tok_wt offset:t_off atIndex:11];
+            [enc setBuffer:b_hit_log offset:t_off atIndex:12];
+            [enc setBuffer:b_miss_log offset:t_off atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        bar();
+        tag("experts");
+        const int max_u = std::min(64, T * topk);
+        {
+            struct { int32_t ne00, n_ff, T; uint64_t nb01, stride; float beta, lambda; } a =
+                {N_EMBD, N_FF, T, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda};
+            [enc setComputePipelineState:pipe(gu_situ_batch_kernel(gr.gu_type))];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:gr.gu_bank offset:0 atIndex:1];
+            [enc setBuffer:b_x offset:0 atIndex:2];
+            [enc setBuffer:b_u_slots offset:u_off atIndex:3];
+            [enc setBuffer:b_u_rsc offset:u_off atIndex:4];
+            [enc setBuffer:b_u_mask offset:u_off atIndex:5];
+            [enc setBuffer:b_u_count offset:c_off atIndex:6];
+            [enc setBuffer:b_h offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((N_FF + 3) / 4, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
+        bar();
+        {
+            struct { int32_t ne00, ne01, T; uint64_t nb01, stride; } a =
+                {N_FF, N_EMBD, T, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+            const bool is_q2 = gr.dn_type == GGML_TYPE_Q2_0;
+            [enc setComputePipelineState:pipe(is_q2 ? "ink_moe_dn_batch_q2_0" : "ink_moe_dn_batch_nvfp4")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
+            [enc setBuffer:b_h offset:0 atIndex:2];
+            [enc setBuffer:b_u_slots offset:u_off atIndex:3];
+            [enc setBuffer:b_u_mask offset:u_off atIndex:4];
+            [enc setBuffer:b_u_count offset:c_off atIndex:5];
+            [enc setBuffer:b_y offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 3) / 4, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
+        bar();
+        {
+            struct { int32_t n, k, n_used, T; } a = {N_EMBD, topk, N_USED, T};
+            [enc setComputePipelineState:pipe("ink_moe_reduce_batch")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_y offset:0 atIndex:1];
+            [enc setBuffer:b_tok_wt offset:t_off atIndex:2];
+            [enc setBuffer:b_tok_u offset:t_off atIndex:3];
+            [enc setBuffer:b_moe offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+    }
+    void moe_dn_reduce_q2_0(id<MTLComputeCommandEncoder> e, const Group & gr, id<MTLBuffer> out, int n_active) {
+        struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_active; } a =
+            {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes, n_active};
+        [e setComputePipelineState:pipe("ink_moe_dn_reduce_q2_0")];
+        [e setBytes:&a length:sizeof(a) atIndex:0];
+        [e setBuffer:gr.dn_bank offset:0 atIndex:1];
+        [e setBuffer:b_h offset:0 atIndex:2];
+        [e setBuffer:b_ids offset:0 atIndex:3];
+        [e setBuffer:b_wt offset:0 atIndex:4];
+        [e setBuffer:out offset:0 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+    }
+
+    void moe(const Layer & l, int il, int T) {
+        const ExpertSrc & e = l.ex;
+        Group & gr = groups[e.group];
+        const int ip = (int) (&l - L.data());
+        const float * bias = l.probs_b.ok() ? (const float *) ((uint8_t *) res.contents + l.probs_b.off) : nullptr;
+        // per token: top-8 experts and their weights
+        std::vector<int> top(T * N_USED);
+        std::vector<float> wts(T * N_USED);
+        for (int t = 0; t < T; ++t) {
+            const float * lg = (const float *) b_router.contents + (size_t) t * N_EXPERT;
+            float prob[N_EXPERT], sel[N_EXPERT]; int order[N_EXPERT];
+            for (int x = 0; x < N_EXPERT; ++x) {
+                prob[x] = 1.0f / (1.0f + expf(-lg[x]));
+                sel[x] = prob[x] + (bias ? bias[x] : 0.0f);
+                if (T == 1 && cache_prior > 0.0f) {
+                    auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
+                    if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) sel[x] += cache_prior;
+                }
+                order[x] = x;
+            }
+            std::partial_sort(order, order + N_USED, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
+            float ws = 0;
+            for (int k = 0; k < topk; ++k) ws += prob[order[k]];
+            for (int k = 0; k < N_USED; ++k) {
+                top[t * N_USED + k] = order[k];
+                wts[t * N_USED + k] = k < topk ? prob[order[k]] / (ws + 1e-20f) * w_scale * e.dn_scale[order[k]] : 0.0f;
+            }
+        }
+        if (dump) {
+            std::vector<float> tk(top.begin(), top.end());
+            dump("ffn_moe_topk-" + std::to_string(il), tk.data(), tk.size());
+        }
+        float * wt = (float *) b_wt.contents;
+        int32_t * rows = (int32_t *) b_rows.contents;
+        float * rsc = (float *) b_rscale.contents;
+        bool did_reduce = false;
+        int reduce_k = N_USED;
+        if (T == 1) {
+            if (pg_study) pregate_study(l, il, top);
+            int32_t slots[N_USED];
+            int nk = 0;
+            int keep_ex[N_USED];
+            float keep_wt[N_USED];
+            if (defer_tau > 0) {
+                float prob[N_USED], psum = 0;
+                const float * lg0 = (const float *) b_router.contents;
+                for (int k = 0; k < topk; ++k) { prob[k] = 1.0f / (1.0f + expf(-lg0[top[k]])); psum += prob[k]; }
+                int keep_k[N_USED];
+                float ksum = 0;
+                for (int k = 0; k < topk; ++k) {
+                    auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + top[k]);
+                    const bool resident = it != gr.slot_of.end() && gr.pending[it->second].load() == 0;
+                    if (resident || prob[k] / psum >= defer_tau) { keep_ex[nk] = top[k]; keep_k[nk++] = k; ksum += prob[k]; }
+                    else {
+                        st.deferred++;
+                        if (it == gr.slot_of.end() && io.queued() < defer_queue_max) { const int x = top[k]; prefetch(ip, &x, 1); }
+                    }
+                }
+                fetch(ip, keep_ex, nk, slots);
+                for (int i = 0; i < nk; ++i) keep_wt[i] = prob[keep_k[i]] / (ksum + 1e-20f) * w_scale * e.dn_scale[keep_ex[i]];
+            } else {
+                nk = topk;
+                for (int k = 0; k < nk; ++k) { keep_ex[k] = top[k]; keep_wt[k] = wts[k]; }
+                fetch(ip, keep_ex, nk, slots);
+            }
+            if (pf_K > 0) {
+                const int np = next_phys(il);
+                if (np >= 0) { auto pred = predict(np, pf_K); prefetch(np, pred.data(), (int) pred.size()); }
+            }
+            int32_t * ids = (int32_t *) b_ids.contents;
+            for (int k = 0; k < nk; ++k) { ids[k] = slots[k]; wt[k] = keep_wt[k]; rows[k] = k; rsc[k] = e.gu_scale[keep_ex[k]]; }
+            begin();
+            if (prof) prof_cur = "experts";
+            if (fused_moe && gu_situ_kernel(gr.gu_type)) {
+                moe_gu_situ(enc, gr, b_x, nk);
+            } else if (nk > 0) {
+                mv_id(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu, nk);
+                bar();
+                situ(nk, 0);
+            }
+            bar();
+            if (fused_dn && gr.dn_type == GGML_TYPE_Q2_0) {
+                moe_dn_reduce_q2_0(enc, gr, b_moe, nk);
+                did_reduce = true;
+            } else {
+                if (nk > 0) {
+                    mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h, nk, b_y, nk);
+                    bar();
+                }
+                reduce_k = nk;
+            }
+        } else {
+            // group rows by expert: row r = one (token, expert) pair; rows of an expert are contiguous
+            std::vector<std::vector<int>> by(N_EXPERT);
+            for (int i = 0; i < T * N_USED; ++i) by[top[i]].push_back(i);
+            std::vector<int> uniq, start(N_EXPERT + 1, 0);
+            int32_t * src = (int32_t *) b_src.contents;
+            int r = 0;
+            for (int x = 0; x < N_EXPERT; ++x) {
+                if (by[x].empty()) continue;
+                uniq.push_back(x);
+                start[x] = r;
+                for (int i : by[x]) { src[r] = i / N_USED; rows[i] = r; wt[i] = wts[i]; rsc[r] = e.gu_scale[x]; r++; }
+            }
+            begin();
+            {   // gather the expert inputs: xg[r] = x[src[r]]
+                struct { int32_t n, n_rows; } a = {N_EMBD, r};
+                [enc setComputePipelineState:pipe("ink_gather")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_x offset:0 atIndex:1]; [enc setBuffer:b_src offset:0 atIndex:2]; [enc setBuffer:b_xg offset:0 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(N_EMBD, r, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            bar();
+            // experts in chunks that fit the cache group; each chunk finishes before the next can evict it
+            const int cap = gr.n_slots;
+            for (size_t c0 = 0; c0 < uniq.size(); c0 += cap) {
+                const int n = (int) std::min<size_t>(cap, uniq.size() - c0);
+                std::vector<int32_t> slots(n);
+                if (c0 > 0) { end_wait(); }
+                if (seq_prefill) fetch_contig(&l - L.data(), uniq.data() + c0, n, slots.data());
+                else             fetch(&l - L.data(), uniq.data() + c0, n, slots.data());
+                if (c0 > 0) begin();
+                for (int i = 0; i < n; ++i) {
+                    const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
+                    const size_t base = (size_t) slots[i] * gr.gu_bytes;
+                    mm(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, base, b_xg, (size_t) r0 * N_EMBD * 4, ne, b_gu, (size_t) r0 * 2 * N_FF * 4);
+                }
+                bar();
+                const int ra = start[uniq[c0]], rb = c0 + n < uniq.size() ? start[uniq[c0 + n]] : r;
+                situ(rb - ra, ra);
+                bar();
+                for (int i = 0; i < n; ++i) {
+                    const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
+                    const size_t base = (size_t) slots[i] * gr.dn_bytes;
+                    mm(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, base, b_h, (size_t) r0 * N_FF * 4, ne, b_y, (size_t) r0 * N_EMBD * 4);
+                }
+                bar();
+            }
+        }
+        if (!did_reduce) {   // b_moe[t] = sum_k wt[t,k] * y[rows[t,k]]
+            struct { int32_t n, k, T; } a = {N_EMBD, reduce_k, T};
+            [enc setComputePipelineState:pipe("ink_moe_reduce")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_y offset:0 atIndex:1]; [enc setBuffer:b_wt offset:0 atIndex:2];
+            [enc setBuffer:b_rows offset:0 atIndex:3]; [enc setBuffer:b_moe offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+    }
+    void situ(int n_rows, int r0) {
+        struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, n_rows, situ_beta, situ_lambda};
+        [enc setComputePipelineState:pipe("ink_situ")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:b_gu offset:(size_t) r0 * 2 * N_FF * 4 atIndex:1];
+        [enc setBuffer:b_rscale offset:(size_t) r0 * 4 atIndex:2];
+        [enc setBuffer:b_h offset:(size_t) r0 * N_FF * 4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(N_FF, n_rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // ---------------------------------------------------------- one ubatch
+    const float * ubatch(const int32_t * tokens, int T, bool want_logits, bool all_logits = false) {
+        const double t0 = now_s();
+        arena_n = 1;                                      // row 0 is the temporary
+        gpu_route_active = ((T == 1 && gpu_route && !dump && n_past >= 8) || (verify_mode && T <= 8));
+        if (gpu_route_active) sync_slot_table();
+        if (verify_mode && !b_hist_trace) b_hist_trace = buf(8 * hist.length);
+        {   // embedding rows from disk (4096-row RAM cache + direct pread for decode/verify to avoid IOPool contention)
+            if (T <= 8 && gpu_route_active) {
+                for (int t = 0; t < T; ++t) {
+                    const int32_t tok = tokens[t];
+                    uint8_t * dst = (uint8_t *) b_emb.contents + (size_t) t * emb_row;
+                    auto it = emb_cache.find(tok);
+                    if (it != emb_cache.end()) {
+                        memcpy(dst, it->second.data(), emb_row);
+                    } else {
+                        if (pread(fd, dst, emb_row, (off_t)(emb_off + (uint64_t) tok * emb_row)) != (ssize_t) emb_row) {
+                            fprintf(stderr, "ink: emb read failed\n"); abort();
+                        }
+                        if (emb_cache.size() >= 4096) emb_cache.clear();
+                        auto & v = emb_cache[tok];
+                        v.resize(emb_row);
+                        memcpy(v.data(), dst, emb_row);
+                    }
+                }
+            } else {
+                std::vector<IOPool::Job> jobs;
+                for (int t = 0; t < T; ++t) jobs.push_back({fd, emb_off + (uint64_t) tokens[t] * emb_row, emb_row, (uint8_t *) b_emb.contents + t * emb_row});
+                io.run_all(jobs);
+            }
+        }
+        begin();
+        {
+            int32_t n = N_EMBD;
+            [enc setComputePipelineState:pipe("ink_embed_iq4xs")];
+            [enc setBuffer:b_emb offset:0 atIndex:0];
+            [enc setBytes:&n length:4 atIndex:1];
+            [enc setBuffer:b_cur offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD / 16, T, 1) threadsPerThreadgroup:MTLSizeMake(144, 1, 1)];
+            bar();
+            rmsnorm(enc, b_cur, 0, &tok_norm, 1, b_cur, 0, N_EMBD, T, eps);
+            bar();
+        }
+        std::vector<int> blocks;
+        for (int il = 0; il < CORE_START; ++il) layer(il, il, T, blocks, nullptr, -1);
+        copy(enc, b_cur, 0, b_prelude, 0, T * N_EMBD);
+        bar();
+        const std::vector<int> prelude_blocks = blocks;
+        for (int pass = 0; pass < n_passes; ++pass) {
+            std::vector<int> bank;
+            int bank_out = -1;
+            if (pass > 0) {
+                bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+                bank_out = arena_add(b_cur, T);
+                bar();
+                copy(enc, b_prelude, 0, b_cur, 0, T * N_EMBD);
+                bar();
+                blocks = prelude_blocks;
+            }
+            for (int ip = CORE_START; ip < CORE_END; ++ip) {
+                const int il = pass == 0 ? ip : N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START);
+                layer(il, ip, T, blocks, pass == 0 ? nullptr : &bank, bank_out);
+            }
+        }
+        for (int il = CORE_END; il < N_PHYS; ++il) layer(il, il, T, blocks, nullptr, -1);
+        tag("output_mix");
+        {
+            std::vector<int> stt = blocks; stt.push_back(arena_add(b_cur, T, ARENA_TMP));
+            bar();
+            mix(enc, stt, res, output_res_query.off, 1, T, b_x, 3);
+            bar();
+            rmsnorm(enc, b_x, 0, &output_norm, 1, b_x, 0, N_EMBD, T, eps);
+            bar();
+            if (want_logits) {
+                if (all_logits && T > 1) {
+                    if (T <= 4) mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
+                    else        mm(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
+                    bar();
+                    ew(enc, "ink_softcap", {T * n_vocab_pad, softcap, 0, 0, 0}, {b_logits});
+                } else {
+                    mv(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, (size_t) (T - 1) * N_EMBD * 4, b_logits, 0);
+                    bar();
+                    ew(enc, "ink_softcap", {n_vocab, softcap, 0, 0, 0}, {b_logits});
+                }
+            }
+        }
+        if (prof && want_logits) { tag("lm_head"); }
+        end_wait();
+        if (gpu_route_active) {
+            const int32_t * hl = (const int32_t *) b_hit_log.contents;
+            const int32_t * ml = (const int32_t *) b_miss_log.contents;
+            cur_pins.clear(); cur_group = -1;
+            const int stride_log = (T == 1) ? N_USED : 8 * N_USED;
+            for (int il = 0; il < N_SLOT; ++il) {
+                const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+                Group & gr = groups[L[ip].ex.group];
+                for (int t = 0; t < T; ++t) {
+                    const int base = il * stride_log + t * N_USED;
+                    for (int k = 0; k < N_USED; ++k) {
+                        const int ex = hl[base + k];
+                        if (ex < 0) break;
+                        st.hits++;
+                        auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
+                        if (it != gr.slot_of.end()) gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[it->second]);
+                    }
+                }
+            }
+            for (int il = 0; il < N_SLOT; ++il) {
+                const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+                Group & gr = groups[L[ip].ex.group];
+                for (int t = 0; t < T; ++t) {
+                    const int base = il * stride_log + t * N_USED;
+                    for (int k = 0; k < N_USED; ++k) {
+                        const int ex = ml[base + k];
+                        if (ex < 0) break;
+                        st.misses++; st.deferred++;
+                        const int64_t key = (int64_t) ip * N_EXPERT + ex;
+                        if (!gr.slot_of.count(key) && io.queued() < defer_queue_max) {
+                            prefetch(ip, &ex, 1);
+                        }
+                    }
+                }
+            }
+            gpu_route_active = false;
+        }
+        if (prof) prof_report();
+        if (dump) { dumpbuf("result_norm", b_x, (size_t) T * N_EMBD); if (want_logits) dumpbuf("result_output", b_logits, n_vocab); }
+        n_past += T;
+        st.tokens += T;
+        st.t_total += now_s() - t0;
+        return want_logits ? (const float *) b_logits.contents : nullptr;
+    }
+
+    // times one candidate: R repetitions of the real decode shape (mv_id over 8 slots for experts, mv for projections)
+    double time_kernel(ggml_type t, int ne00, int ne01, bool expert, id<MTLBuffer> w, size_t woff, size_t stride, int R, std::vector<float> & out) {
+        float * x = (float *) b_xg.contents;
+        for (int i = 0; i < N_USED * ne00; ++i) x[i] = sinf(i * 0.37f) * 0.5f;
+        int32_t * ids = (int32_t *) b_ids.contents;
+        for (int k = 0; k < N_USED; ++k) ids[k] = k;
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+        for (int r = 0; r < R; ++r) {
+            if (expert) mv_id(e, t, ne00, ne01, w, woff, stride, b_xg, 1, b_y, N_USED);
+            else        mv(e, t, ne00, ne01, w, woff, b_xg, 0, b_y, 0);
+        }
+        [e endEncoding]; [c commit]; [c waitUntilCompleted];
+        const size_t n = (size_t) (expert ? N_USED : 1) * ne01;
+        out.assign((const float *) b_y.contents, (const float *) b_y.contents + n);
+        return (c.GPUEndTime - c.GPUStartTime) / R;
+    }
+    int autotune(const std::string & path) {
+        struct Case { ggml_type t; int ne00, ne01; bool expert; id<MTLBuffer> w; size_t woff, stride; std::string what; };
+        std::vector<Case> cases;
+        // experts: the first layer of every group, all 8 slots filled with real experts 0..7
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            Group & gr = groups[gi];
+            int il = 0; while (L[il].ex.group != (int) gi) ++il;
+            int ex[N_USED]; int32_t sl[N_USED]; for (int k = 0; k < N_USED; ++k) ex[k] = k;
+            fetch(il, ex, N_USED, sl);
+            // the slots of experts 0..7 may be anywhere; copy them into slots 0..7 order through ids
+            int32_t * ids = (int32_t *) b_ids.contents; (void) ids;
+            cases.push_back({gr.gu_type, N_EMBD, 2 * N_FF, true, gr.gu_bank, (size_t) 0, gr.gu_bytes, std::string("gate_up ") + ggml_type_name(gr.gu_type)});
+            cases.push_back({gr.dn_type, N_FF, N_EMBD, true, gr.dn_bank, (size_t) 0, gr.dn_bytes, std::string("down    ") + ggml_type_name(gr.dn_type)});
+        }
+        // projections: one representative tensor per type
+        std::map<int, const Wt *> rep_w;
+        for (auto & l : L) for (const Wt * w : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wgate, &l.rel})
+            if (w->ok() && w->type != GGML_TYPE_F32 && !rep_w.count(w->type)) rep_w[w->type] = w;
+        rep_w[output.type] = &output;
+        for (auto & [t, w] : rep_w) cases.push_back({(ggml_type) t, (int) w->ne[0], (int) w->ne[1], false, res, w->off, 0, std::string("proj    ") + ggml_type_name((ggml_type) t)});
+
+        const bool table_kernel[GGML_TYPE_COUNT] = {};
+        auto nsg_ok = [&](ggml_type t) -> std::vector<int> {
+            (void) table_kernel;
+            if (t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ4_XS) return {2};
+            return {1, 2, 4, 8};
+        };
+        // libraries per nr0 candidate (all types set to the same value)
+        std::map<int, id<MTLLibrary>> libs;
+        id<MTLLibrary> lib0 = lib;
+        auto saved_pso = pso;
+        std::string err;
+        for (int v : {1, 2, 4, 8}) {
+            std::map<int, int> nr0;
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) if (nr0_name((ggml_type) t)) nr0[t] = v;
+            libs[v] = compile(nr0, err);
+            if (!libs[v]) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        }
+        std::map<int, std::tuple<double, int, int>> best;      // type -> (time, nr0, nsg), summed over its cases
+        std::map<int, std::map<std::pair<int, int>, double>> acc;
+        const int R = 40;
+        for (auto & c : cases) {
+            // reference output: default parameters, default library
+            lib = lib0; pso = saved_pso; tune.clear();
+            std::vector<float> ref;
+            const double t_def = time_kernel(c.t, c.ne00, c.ne01, c.expert, c.w, c.woff, c.stride, R, ref);
+            const MV d = mv_params_default(c.t, c.ne00);
+            double bt = t_def; int bn = d.nr0, bs = d.nsg;
+            for (int v : {1, 2, 4, 8}) for (int g : nsg_ok(c.t)) {
+                if (c.ne00 < g * v * 32 / 32) continue;
+                lib = libs[v]; pso.clear(); tune.clear(); tune[c.t] = {v, g};
+                std::vector<float> o;
+                const double tt = time_kernel(c.t, c.ne00, c.ne01, c.expert, c.w, c.woff, c.stride, R, o);
+                double num = 0, den = 0;
+                for (size_t i = 0; i < ref.size(); ++i) { const double dd = o[i] - ref[i]; num += dd * dd; den += (double) ref[i] * ref[i]; }
+                const double rel = sqrt(num / std::max(den, 1e-30));
+                const bool ok = rel < 1e-4;
+                acc[c.t][{v, g}] += ok ? tt : 1e9;
+                if (ok && tt < bt) { bt = tt; bn = v; bs = g; }
+            }
+            fprintf(stderr, "tune %-14s %5dx%-5d default nr0=%d nsg=%d %7.1f us | best nr0=%d nsg=%d %7.1f us (%.2fx)\n", c.what.c_str(), c.ne01, c.ne00,
+                    d.nr0, d.nsg, t_def * 1e6, bn, bs, bt * 1e6, t_def / bt);
+            acc[c.t][{-1, -1}] += t_def;
+        }
+        // per type: the parameters with the lowest total time over its cases (default if nothing beats it)
+        FILE * f = fopen(path.c_str(), "w");
+        for (auto & [t, m] : acc) {
+            const double t_def = m[{-1, -1}];
+            double bt = t_def; std::pair<int, int> bp = {-1, -1};
+            for (auto & [k, v] : m) if (k.first > 0 && v < bt) { bt = v; bp = k; }
+            if (bp.first > 0 && bt < t_def * 0.97) {
+                fprintf(f, "%s %d %d\n", ggml_type_name((ggml_type) t), bp.first, bp.second);
+                fprintf(stderr, "tuned %-8s nr0=%d nsg=%d  %.2fx\n", ggml_type_name((ggml_type) t), bp.first, bp.second, t_def / bt);
+            }
+        }
+        fclose(f);
+        lib = lib0; pso = saved_pso; tune.clear();
+        return 0;
+    }
+
+    // dispatch overhead: n tiny dispatches, serial vs concurrent encoders with a barrier every k dispatches
+    void dispatch_bench() {
+        for (int mode = 0; mode < 4; ++mode) {
+            const int n = 2500, k = mode == 0 ? 1 : (mode == 1 ? 1 : (mode == 2 ? 4 : 16));
+            id<MTLCommandBuffer> c = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = mode == 0 ? [c computeCommandEncoder] : [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            for (int i = 0; i < n; ++i) {
+                EW a = {N_EMBD, 1.0f, 0, 0, 0};
+                [e setComputePipelineState:pipe("ink_copy")];
+                [e setBytes:&a length:sizeof(a) atIndex:0];
+                [e setBuffer:b_cur offset:0 atIndex:1];
+                [e setBuffer:b_in[i % 3] offset:0 atIndex:2];
+                [e dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (mode > 0 && (i + 1) % k == 0) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            [e endEncoding]; [c commit]; [c waitUntilCompleted];
+            const char * names[] = {"serial", "concurrent, barrier every 1", "concurrent, barrier every 4", "concurrent, barrier every 16"};
+            fprintf(stderr, "dispatch_bench %-30s %d dispatches: %.2f ms GPU = %.1f us each\n", names[mode], n,
+                    (c.GPUEndTime - c.GPUStartTime) * 1e3, (c.GPUEndTime - c.GPUStartTime) * 1e6 / n);
+        }
+    }
+
+    // mat-mat (T rows) vs mat-vec per row, + fused decode MoE vs unfused
+    int selftest() {
+        int fails = 0;
+        // 1. Fused decode MoE kernels vs unfused (8 experts per group)
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            Group & gr = groups[gi];
+            int il = 0; while (L[il].ex.group != (int) gi) ++il;
+            int ex[N_USED]; int32_t sl[N_USED]; for (int k = 0; k < N_USED; ++k) ex[k] = k;
+            fetch(il, ex, N_USED, sl);
+            float * x = (float *) b_x.contents;
+            for (int i = 0; i < N_EMBD; ++i) x[i] = sinf(i * 0.37f) * 0.5f;
+            int32_t * ids = (int32_t *) b_ids.contents;
+            float * wt = (float *) b_wt.contents;
+            int32_t * rows = (int32_t *) b_rows.contents;
+            float * rsc = (float *) b_rscale.contents;
+            for (int k = 0; k < N_USED; ++k) { ids[k] = sl[k]; wt[k] = 0.1f + 0.02f * k; rows[k] = k; rsc[k] = L[il].ex.gu_scale[k]; }
+
+            const int R = 20;
+            // Unfused gate_up + situ
+            double t_gu_old = 0, t_gu_new = 0;
+            std::vector<float> ref_h, got_h;
+            {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                for (int r = 0; r < R; ++r) {
+                    mv_id(e, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu, N_USED);
+                    struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, N_USED, situ_beta, situ_lambda};
+                    [e setComputePipelineState:pipe("ink_situ")];
+                    [e setBytes:&a length:sizeof(a) atIndex:0];
+                    [e setBuffer:b_gu offset:0 atIndex:1]; [e setBuffer:b_rscale offset:0 atIndex:2]; [e setBuffer:b_h offset:0 atIndex:3];
+                    [e dispatchThreads:MTLSizeMake(N_FF, N_USED, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                t_gu_old = (c.GPUEndTime - c.GPUStartTime) / R;
+                ref_h.assign((const float *) b_h.contents, (const float *) b_h.contents + N_USED * N_FF);
+            }
+            if (gu_situ_kernel(gr.gu_type)) {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                for (int r = 0; r < R; ++r) moe_gu_situ(e, gr, b_x, N_USED);
+                [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                t_gu_new = (c.GPUEndTime - c.GPUStartTime) / R;
+                got_h.assign((const float *) b_h.contents, (const float *) b_h.contents + N_USED * N_FF);
+                double num = 0, den = 0;
+                for (size_t i = 0; i < ref_h.size(); ++i) { double d = got_h[i] - ref_h[i]; num += d * d; den += (double) ref_h[i] * ref_h[i]; }
+                double rel = sqrt(num / std::max(den, 1e-30));
+                bool bad = rel > 1e-4; fails += bad;
+                fprintf(stderr, "fused gu+situ %-8s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                        ggml_type_name(gr.gu_type), t_gu_old * 1e6, t_gu_new * 1e6, t_gu_old / t_gu_new, rel, bad ? "FAIL" : "OK");
+            }
+            // Down + reduce
+            if (gr.dn_type == GGML_TYPE_Q2_0) {
+                double t_dn_old = 0, t_dn_new = 0;
+                std::vector<float> ref_o, got_o;
+                {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < R; ++r) {
+                        mv_id(e, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h, N_USED, b_y, N_USED);
+                        struct { int32_t n, k, T; } a = {N_EMBD, N_USED, 1};
+                        [e setComputePipelineState:pipe("ink_moe_reduce")];
+                        [e setBytes:&a length:sizeof(a) atIndex:0];
+                        [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:b_wt offset:0 atIndex:2];
+                        [e setBuffer:b_rows offset:0 atIndex:3]; [e setBuffer:b_moe offset:0 atIndex:4];
+                        [e dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_dn_old = (c.GPUEndTime - c.GPUStartTime) / R;
+                    ref_o.assign((const float *) b_moe.contents, (const float *) b_moe.contents + N_EMBD);
+                }
+                {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < R; ++r) {
+                        struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+                        [e setComputePipelineState:pipe("ink_mv_id_q2_0")];
+                        [e setBytes:&a length:sizeof(a) atIndex:0];
+                        [e setBuffer:gr.dn_bank offset:0 atIndex:1];
+                        [e setBuffer:b_h offset:0 atIndex:2];
+                        [e setBuffer:b_ids offset:0 atIndex:3];
+                        [e setBuffer:b_y offset:0 atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 7) / 8, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                        struct { int32_t n, k, T; } ar = {N_EMBD, N_USED, 1};
+                        [e setComputePipelineState:pipe("ink_moe_reduce")];
+                        [e setBytes:&ar length:sizeof(ar) atIndex:0];
+                        [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:b_wt offset:0 atIndex:2];
+                        [e setBuffer:b_rows offset:0 atIndex:3]; [e setBuffer:b_moe offset:0 atIndex:4];
+                        [e dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_dn_new = (c.GPUEndTime - c.GPUStartTime) / R;
+                    got_o.assign((const float *) b_moe.contents, (const float *) b_moe.contents + N_EMBD);
+                }
+                double num = 0, den = 0;
+                for (size_t i = 0; i < ref_o.size(); ++i) { double d = got_o[i] - ref_o[i]; num += d * d; den += (double) ref_o[i] * ref_o[i]; }
+                double rel = sqrt(num / std::max(den, 1e-30));
+                bool bad = rel > 1e-4; fails += bad;
+                fprintf(stderr, "fused dn+red  %-8s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                        ggml_type_name(gr.dn_type), t_dn_old * 1e6, t_dn_new * 1e6, t_dn_old / t_dn_new, rel, bad ? "FAIL" : "OK");
+            }
+        }
+        return fails;
+    }
+
+    // original mat-mat selftest
+    int selftest_mm() {
+        dispatch_bench();
+        int fails = 0;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            Group & gr = groups[gi];
+            int il = 0;
+            while (L[il].ex.group != (int) gi) ++il;
+            int ex0 = 0; int32_t slot;
+            fetch(il, &ex0, 1, &slot);
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool down = pass == 1;
+                const ggml_type t = down ? gr.dn_type : gr.gu_type;
+                const int ne00 = down ? N_FF : N_EMBD, ne01 = down ? N_EMBD : 2 * N_FF;
+                const size_t woff = (size_t) slot * (down ? gr.dn_bytes : gr.gu_bytes);
+                id<MTLBuffer> bank = down ? gr.dn_bank : gr.gu_bank;
+                for (int T : {1, 2, 3, 5, 8, 17, 31, 32, 33, 40}) {
+                    float * x = (float *) b_xg.contents;
+                    for (int i = 0; i < T * ne00; ++i) x[i] = sinf(i * 0.37f + T) * 0.5f;
+                    begin();
+                    mm(enc, t, ne00, ne01, bank, woff, b_xg, 0, T, b_y, 0);
+                    for (int r = 0; r < T; ++r) mv(enc, t, ne00, ne01, bank, woff, b_xg, (size_t) r * ne00 * 4, b_gu, (size_t) r * ne01 * 4);
+                    end_wait();
+                    const float * a = (const float *) b_y.contents, * bb = (const float *) b_gu.contents;
+                    double worst = 0; int wr = -1;
+                    for (int r = 0; r < T; ++r) {
+                        double num = 0, den = 0;
+                        for (int i = 0; i < ne01; ++i) { const double d = a[r * ne01 + i] - bb[r * ne01 + i]; num += d * d; den += (double) bb[r * ne01 + i] * bb[r * ne01 + i]; }
+                        const double rel = sqrt(num / std::max(den, 1e-30));
+                        if (rel > worst) { worst = rel; wr = r; }
+                    }
+                    const bool bad = worst > 5e-3;
+                    fails += bad;
+                    if (bad || opt.verbose) fprintf(stderr, "selftest %-8s %s T=%2d: worst row %2d rel %.2e %s\n", ggml_type_name(t),
+                                                    down ? "down   " : "gate_up", T, wr, worst, bad ? "FAIL" : "");
+                }
+            }
+        }
+        return fails;
+    }
+
+    const float * eval_verify(const int32_t * tokens, int T) {
+        if (T < 1 || T > 8) { fprintf(stderr, "ink: eval_verify T=%d out of range\n", T); abort(); }
+        last_verify_pos0 = n_past;
+        last_verify_T = T;
+        verify_mode = true;
+        const float * lg = ubatch(tokens, T, true, true);
+        verify_mode = false;
+        return lg;
+    }
+    void rollback(int n_keep) {
+        if (n_keep < 1 || n_keep > last_verify_T) return;
+        if (n_keep < last_verify_T) {
+            n_past = last_verify_pos0 + n_keep;
+            memcpy(hist.contents, (uint8_t *) b_hist_trace.contents + (size_t)(n_keep - 1) * hist.length, hist.length);
+        }
+    }
+
+    const float * eval(const int32_t * tokens, int n, bool want_logits) {
+        if (prof) prof_t.clear();
+        const float * lg = nullptr;
+        for (int i = 0; i < n; i += UB) {
+            const int T = std::min(UB, n - i);
+            lg = ubatch(tokens + i, T, want_logits && i + T == n);
+        }
+        return lg;
+    }
+};
+
+Engine::Engine() : p(new Impl) {}
+Engine::~Engine() {}
+bool Engine::init(const Options & o, std::string & err) { return p->init(o, err); }
+void Engine::reset() { p->reset(); }
+const float * Engine::eval(const int32_t * t, int n, bool want_logits) { return p->eval(t, n, want_logits); }
+const float * Engine::eval_verify(const int32_t * t, int T) { return p->eval_verify(t, T); }
+void Engine::rollback(int n_keep) { p->rollback(n_keep); }
+int Engine::n_vocab() const { return p->n_vocab; }
+int Engine::n_vocab_pad() const { return p->n_vocab_pad; }
+int Engine::pos() const { return p->n_past; }
+void Engine::set_dump(DumpFn fn) { p->dump = std::move(fn); }
+int Engine::selftest() { return p->selftest(); }
+void Engine::report() { p->pregate_report(); }
+int Engine::autotune(const std::string & out) { return p->autotune(out); }
+const Stats & Engine::stats() const { return p->st; }
+
+} // namespace ink
