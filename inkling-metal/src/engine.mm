@@ -960,7 +960,7 @@ struct Engine::Impl {
 
     // prefill: experts ex[0..n) (ascending). Cached experts stay where they are; misses go to consecutive free slots
     // from a rotating pointer, so runs of consecutive missing ids become big sequential reads.
-    void fetch_contig(int il, const int * ex, int n, int32_t * slots) {
+    void fetch_contig(int il, const int * ex, int n, int32_t * slots, const std::vector<int> * extra_pins = nullptr) {
         if (prefill_pf_cnt.load() > 0) {
             const double tw = now_s();
             io.wait(&prefill_pf_cnt);
@@ -969,6 +969,7 @@ struct Engine::Impl {
         ExpertSrc & e = L[il].ex;
         Group & gr = groups[e.group];
         std::vector<char> pinned(gr.n_slots, 0);
+        if (extra_pins) for (int ps : *extra_pins) if (ps >= 0 && ps < gr.n_slots) pinned[ps] = 1;
         std::vector<int> miss;
         for (int i = 0; i < n; ++i) {
             auto it = gr.slot_of.find((int64_t) il * N_EXPERT + ex[i]);
@@ -1050,6 +1051,11 @@ struct Engine::Impl {
                              : [cb computeCommandEncoder];
     }
     void bar() { if (use_concurrent && enc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+    void commit_async() {
+        [enc endEncoding]; [cb commit];
+        st.n_cb++;
+        enc = nil; cb = nil;
+    }
     void end_wait() {
         [enc endEncoding]; [cb commit];
         const double t0 = now_s();
@@ -1150,9 +1156,11 @@ struct Engine::Impl {
             const int nq = (int) l.attn_res_query.ne[1];
             mix(enc, stt, res, l.attn_res_query.off, nq, T, b_mixq, 0);
             bar();
-            for (int j = 0; j < 3; ++j) copy(enc, b_mixq, (size_t) (swa ? 0 : j) * row * 4, in[j], 0, (int) row);
+            const int n_cp = (swa && !loop) ? 1 : 3;
+            for (int j = 0; j < n_cp; ++j) copy(enc, b_mixq, (size_t) (swa ? 0 : j) * row * 4, in[j], 0, (int) row);
         } else {
-            for (int j = 0; j < 3; ++j) copy(enc, b_cur, 0, in[j], 0, (int) row);
+            const int n_cp = (swa && !loop) ? 1 : 3;
+            for (int j = 0; j < n_cp; ++j) copy(enc, b_cur, 0, in[j], 0, (int) row);
         }
         bar();
         tag("loop_ctrl");
@@ -1660,14 +1668,21 @@ struct Engine::Impl {
                 [enc dispatchThreads:MTLSizeMake(N_EMBD, r, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             bar();
-            // experts in chunks that fit the cache group; each chunk finishes before the next can evict it
-            const int cap = gr.n_slots;
+            // experts in chunks: pipeline SSD reads with GPU mm() inside the same layer when >= 24 experts miss!
+            int n_miss = 0;
+            for (int x : uniq) if (!gr.slot_of.count((int64_t) ip * N_EXPERT + x)) n_miss++;
+            const int pf_chunk = getenv("INK_PF_CHUNK") ? std::max(8, atoi(getenv("INK_PF_CHUNK"))) : 16;
+            const bool do_pipe = (T >= 128 && seq_prefill && !prof && !dump && uniq.size() <= (size_t) gr.n_slots && n_miss >= 24);
+            const int cap = do_pipe ? pf_chunk : gr.n_slots;
+            std::vector<int> layer_pins;
+            if (do_pipe) layer_pins.reserve(uniq.size());
             for (size_t c0 = 0; c0 < uniq.size(); c0 += cap) {
                 const int n = (int) std::min<size_t>(cap, uniq.size() - c0);
                 std::vector<int32_t> slots(n);
-                if (c0 > 0) { end_wait(); }
-                if (seq_prefill) fetch_contig(&l - L.data(), uniq.data() + c0, n, slots.data());
-                else             fetch(&l - L.data(), uniq.data() + c0, n, slots.data());
+                if (c0 > 0 && !do_pipe) { end_wait(); }
+                if (seq_prefill) fetch_contig(ip, uniq.data() + c0, n, slots.data(), do_pipe ? &layer_pins : nullptr);
+                else             fetch(ip, uniq.data() + c0, n, slots.data());
+                if (do_pipe) layer_pins.insert(layer_pins.end(), slots.begin(), slots.end());
                 if (c0 > 0) begin();
                 for (int i = 0; i < n; ++i) {
                     const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
@@ -1684,7 +1699,9 @@ struct Engine::Impl {
                     mm(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, base, b_h, (size_t) r0 * N_FF * 4, ne, b_y, (size_t) r0 * N_EMBD * 4);
                 }
                 bar();
+                if (do_pipe && c0 + n < uniq.size()) commit_async();
             }
+            if (do_pipe) { cur_pins = std::move(layer_pins); cur_group = e.group; }
         }
         if (!did_reduce) {   // b_moe[t] = sum_k wt[t,k] * y[rows[t,k]]
             struct { int32_t n, k, T; } a = {N_EMBD, reduce_k, T};
