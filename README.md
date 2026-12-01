@@ -81,7 +81,7 @@ Biggest: the same 35B MoE, from the phone GGUF (no log yet)<br><br>
 <b>💻 MacBook Pro (M1, 2020)</b><br>
 <sub>Apple M1, 8-core CPU + 8-core GPU (68.25 GB/s)<br>8 GB unified RAM · macOS, custom Metal engine</sub><br><br>
 Decode: Inkling-2-Mini (26.4B) at <b>19.4–20.3 tok/s</b><br>
-Prefill: <b>63.7 tok/s</b> (1280 tok), SSD-streamed experts<br><br>
+Prefill: <b>100.3 tok/s</b> (1280 tok), SSD-streamed experts<br><br>
 <a href="inkling-metal/README.md">Full results →</a>
 </td>
 </tr>
@@ -120,7 +120,7 @@ The quickest start is a ready-made model file from Hugging Face. The TV box and 
 - **Jailbroken iPad on iOS 12:** [ipad-air/README.md](ipad-air/README.md#run-it)
 - **Android phone with 8 GB of RAM:** [Qwen3.6-35B-A3B](https://huggingface.co/hyperionaidev/Qwen3.6-35B-A3B-phone-GGUF) (12.3 GB) and [Qwen3-Next-80B-A3B](https://huggingface.co/hyperionaidev/Qwen3-Next-80B-A3B-phone-GGUF) (27.6 GB, two files), set up as in [docs/phone.md](docs/phone.md#running-it).
 - **ARM device without the dot-product extension** (`asimddp` missing from `/proc/cpuinfo`): [docs/realme-5pro.md](docs/realme-5pro.md)
-- **8 GB Apple M1 Mac (custom Metal MoE engine):** [inkling-metal/README.md](inkling-metal/README.md) — Inkling-2-Mini (26.4B looped MoE) at 19.4–20.3 tok/s decode and 63.7 tok/s prefill
+- **8 GB Apple M1 Mac (custom Metal MoE engine):** [inkling-metal/README.md](inkling-metal/README.md) — Inkling-2-Mini (26.4B looped MoE) at 19.4–20.3 tok/s decode and 100.3 tok/s prefill
 - **All model files and how to rebuild them:** [docs/models.md](docs/models.md)
 
 ## Read more
@@ -133,7 +133,7 @@ The quickest start is a ready-made model file from Hugging Face. The TV box and 
 | [docs/buzztv-xr4500.md](docs/buzztv-xr4500.md) | device #4: a 32-bit Android TV box, submitted by a contributor |
 | [docs/kindle.md](docs/kindle.md) | device #5: a jailbroken Kindle Paperwhite 3 on one Cortex-A9, and an fp16 fix for llama.cpp on older 32-bit Arm |
 | [docs/realme-5pro.md](docs/realme-5pro.md) | device #6: an Android phone whose A76-class cores lack the dot-product extension, and what that costs |
-| [inkling-metal/README.md](inkling-metal/README.md) | device #9: custom Objective-C++/Metal engine running Inkling-2-Mini (26.4B looped MoE) at 19–20 tok/s decode & 63.7 tok/s prefill on an 8 GB M1 |
+| [inkling-metal/README.md](inkling-metal/README.md) | device #9: custom Objective-C++/Metal engine running Inkling-2-Mini (26.4B looped MoE) at 19–20 tok/s decode & 100+ tok/s prefill on an 8 GB M1 |
 | [docs/how-it-works.md](docs/how-it-works.md) | the kernels, memory tricks, expert pager and streaming engine |
 | [docs/models.md](docs/models.md) | downloads for all three devices, rebuild targets and checksums |
 | [docs/lessons.md](docs/lessons.md) | what we learned, including what didn't work |

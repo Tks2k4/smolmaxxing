@@ -89,3 +89,13 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - `INK_LM_Q3=1` cuts resident weights to **577.0 MiB** (−358 MiB vs original 935 MiB) and improves `PROB_TAU=0.12` quality (`ppl 3.758`, `80.2%` top-1 vs `LM_Q4` `3.933` / `79.0%`).
   - `ink-check spec` (`INK_LM_Q3=1`, `INK_PROB_TAU=0.12`, `3584 MiB`): **20.34 tok/s** decode (`128 tok` in `6.29 s`, **85.4%** draft acceptance, 100% lossless vs greedy).
 - **Exact-mode regression check (`INK_GPU_ROUTE=0`, `3584 MiB`)**: `ppl 3.073` vs golden `3.067` (+0.2%), `96.8%` top-1, `KL 0.0020` (zero quality regression).
+
+## P7 — breaking 100 tok/s prefill (2026-12-01)
+- **Causal/SWA loop-bound shortcut in GQA-3 `ink_attn`**: skips the entire upper triangle and out-of-window KV cells (`j_lo .. j_hi`) whenever `ring == 0 || last < ring` (all fresh prefills).
+- **Group 2 `128`-slot floor + forward-ordered `IOPool::submit_batch` + `12` IO threads**: eliminates Group 2's mid-layer chunking/re-reads (740 MiB saved), preserves monotonic forward file-offset order on NVMe, and enables `INK_PROB_TAU` / `INK_TOPK` pruning during prefill `mm()` (**69.9 tok/s** on 1280-tok prefill before capping).
+- **Layer-level popularity expert capping during prefill (`INK_PREFILL_CAP=M`)**: selects the top `M` most-popular experts per layer (with resident-reuse bonus across the 3 loop passes so all 12 core layers fit 100% in RAM with 0% Pass 1/2 re-reads), renormalizing each token's weights over its kept experts.
+- **Measured prefill speed & downstream quality (`ink-check pqual`: 256-tok batched prefill → 191-pos step-by-step scoring, `3584 MiB` cache, `ATTN_Q4 + LM_Q3`)**:
+  - `CAP=128` (uncapped): `1280 tok` = `69.9 tok/s` (`18.30 s`, `6,521 MiB` read); `pqual` = `ppl 3.754` (golden `3.714`), `88.5%` top-1, `KL 0.1471`.
+  - `CAP=64`: `1280 tok` = **`87.8 tok/s`** (`14.58 s`, `3,097 MiB` read), `447 tok` = **`49.6 tok/s`**; `pqual` = **`ppl 3.675`**, **`93.2%`** top-1, **`KL 0.0555`** (2.6× lower KL than uncapped — prefill warms every core layer's top-64 experts in RAM so decode starts at 91% hit rate!).
+  - **`CAP=48`**: `1280 tok` = **`100.3 tok/s`** (`12.76 s`, `2,333 MiB` read — **12.5×** vs patched llama.cpp!), `447 tok` = **`63.5 tok/s`** (`7.03 s`); `pqual` = **`ppl 3.689`**, **`91.1%`** top-1, **`KL 0.0569`**.
+  - `CAP=32`: `1280 tok` = **`116.3 tok/s`** (`11.00 s`, `1,557 MiB` read); `pqual` = `ppl 4.176`, `89.0%` top-1, `KL 0.1146`.

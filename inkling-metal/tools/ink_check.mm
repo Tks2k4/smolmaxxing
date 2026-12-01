@@ -34,7 +34,7 @@ static ink::Options opts(const char * model) {
     o.shader_dir = INK_SHADER_DIR;
     o.cache_mib = getenv("INK_CACHE_MIB") ? atoi(getenv("INK_CACHE_MIB")) : 1024;
     o.ubatch = getenv("INK_UB") ? atoi(getenv("INK_UB")) : 256;
-    o.io_threads = getenv("INK_IO_THREADS") ? atoi(getenv("INK_IO_THREADS")) : 8;
+    o.io_threads = getenv("INK_IO_THREADS") ? atoi(getenv("INK_IO_THREADS")) : 12;
     o.n_ctx = getenv("INK_CTX") ? atoi(getenv("INK_CTX")) : 2048;
     if (getenv("INK_TUNING")) o.tuning = getenv("INK_TUNING");
     o.verbose = true;
@@ -385,6 +385,53 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
     return 0;
 }
 
+// pqual MODEL LOGITS_GOLDEN: batched prefill of first 256 tokens, then step-by-step quality over remaining positions
+static int run_pqual(const char * model, const std::string & path) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return 1;
+    int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
+    const int N = hdr[0], K = hdr[2];
+    std::vector<int32_t> toks(N); fread(toks.data(), 4, N, f);
+    struct Pos { float lse, next; std::vector<int32_t> id; std::vector<float> lg; };
+    std::vector<Pos> gp(N);
+    for (int i = 0; i < N; ++i) {
+        fread(&gp[i].lse, 4, 1, f); fread(&gp[i].next, 4, 1, f);
+        gp[i].id.resize(K); gp[i].lg.resize(K);
+        for (int k = 0; k < K; ++k) { fread(&gp[i].id[k], 4, 1, f); fread(&gp[i].lg[k], 4, 1, f); }
+    }
+    fclose(f);
+    const int n_pf = std::min(N - 64, 256);
+    ink::Engine eng; std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    auto s0 = eng.stats();
+    const float * lg = eng.eval(toks.data(), n_pf, true);
+    auto s1 = eng.stats();
+    double nll = 0, nll_g = 0, kl = 0; int top1 = 0, n = 0;
+    const int nv = eng.n_vocab();
+    for (int i = n_pf - 1; i + 1 < N; ++i) {
+        if (i >= n_pf) lg = eng.step(toks[i], true);
+        double mx = -1e30; for (int v = 0; v < nv; ++v) mx = std::max(mx, (double) lg[v]);
+        double z = 0; for (int v = 0; v < nv; ++v) z += std::exp(lg[v] - mx);
+        const double lse = mx + std::log(z);
+        nll += lse - lg[toks[i + 1]];
+        nll_g += -gp[i].next;
+        int am = 0; for (int v = 1; v < nv; ++v) if (lg[v] > lg[am]) am = v;
+        top1 += am == gp[i].id[0];
+        double zg = 0, ze = 0;
+        for (int k = 0; k < K; ++k) { zg += std::exp(gp[i].lg[k] - gp[i].lg[0]); ze += std::exp(lg[gp[i].id[k]] - lg[gp[i].id[0]]); }
+        double d = 0;
+        for (int k = 0; k < K; ++k) {
+            const double pg = std::exp(gp[i].lg[k] - gp[i].lg[0]) / zg, pe = std::exp(lg[gp[i].id[k]] - lg[gp[i].id[0]]) / ze;
+            if (pg > 0) d += pg * std::log(pg / std::max(pe, 1e-30));
+        }
+        kl += d; n++;
+    }
+    printf("pqual (prefill %d tok in %.2f s = %.1f tok/s, read %.0f MiB) -> next %d pos: ppl %.3f (golden %.3f), top-1 %.1f%%, KL %.4f\n",
+           n_pf, s1.t_total - s0.t_total, n_pf / (s1.t_total - s0.t_total), (s1.bytes_read - s0.bytes_read) / 1048576.0,
+           n, std::exp(nll / n), std::exp(nll_g / n), 100.0 * top1 / n, kl / n);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 4) { fprintf(stderr, "usage: ink-check act|greedy MODEL GOLDEN\n"); return 1; }
     const std::string mode = argv[1];
@@ -392,6 +439,7 @@ int main(int argc, char ** argv) {
     if (mode == "bench") return run_bench(argv[2], argv[3]);
     if (mode == "vbench") return run_verify_bench(argv[2], argv[3]);
     if (mode == "spec") return run_spec_bench(argv[2], argv[3]);
+    if (mode == "pqual") return run_pqual(argv[2], argv[3]);
     if (mode == "quality") return run_quality(argv[2], argv[3]);
     if (mode == "tune") { ink::Engine e; std::string err; if (!e.init(opts(argv[2]), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; } return e.autotune(argv[3]); }
     if (mode == "selftest") { ink::Engine e; std::string err; if (!e.init(opts(argv[2]), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; } return e.selftest() ? 2 : 0; }

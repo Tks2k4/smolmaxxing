@@ -97,6 +97,16 @@ public:
         { std::lock_guard<std::mutex> l(m); if (urgent) q.push_front(j); else q.push_back(j); }
         cv.notify_one();
     }
+    // Submit a batch of jobs preserving forward sequential file order (even when urgent!)
+    void submit_batch(const std::vector<Job> & jobs, bool urgent) {
+        if (jobs.empty()) return;
+        {
+            std::lock_guard<std::mutex> l(m);
+            if (urgent) q.insert(q.begin(), jobs.begin(), jobs.end());
+            else        q.insert(q.end(), jobs.begin(), jobs.end());
+        }
+        cv.notify_all();
+    }
     size_t queued() { std::lock_guard<std::mutex> l(m); return q.size(); }
     void wait(std::atomic<int> * c) {
         if (c->load() <= 0) return;
@@ -106,7 +116,8 @@ public:
     bool run_all(std::vector<Job> & jobs) {
         if (jobs.empty()) return true;
         std::atomic<int> c((int) jobs.size());
-        for (auto & j : jobs) { Job x = j; x.counter = &c; submit(x, true); }
+        for (auto & j : jobs) j.counter = &c;
+        submit_batch(jobs, true);
         wait(&c);
         return !failed;
     }
@@ -662,10 +673,31 @@ struct Engine::Impl {
         double wsum = 0;
         for (size_t i = 0; i < groups.size(); ++i) wsum += (double) visits[i] * groups[i].stride;
         const size_t budget = opt.cache_mib << 20;
+        std::vector<int> slots(groups.size(), 0);
+        for (size_t i = 0; i < groups.size(); ++i) {
+            slots[i] = std::max(N_USED + 1, (int) (budget * (visits[i] * groups[i].stride / wsum) / groups[i].stride));
+        }
+        // Ensure every core group (visits >= N_PASSES) fits at least 1 full layer (128 experts) to avoid mid-layer prefill chunking/thrashing
+        if (budget >= (2048ULL << 20)) {
+            size_t extra_bytes = 0;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                if (visits[i] >= N_PASSES && slots[i] < N_EXPERT) {
+                    extra_bytes += (size_t)(N_EXPERT - slots[i]) * groups[i].stride;
+                    slots[i] = N_EXPERT;
+                }
+            }
+            if (extra_bytes > 0) {
+                // Trim from the largest group
+                size_t biggest = 0;
+                for (size_t i = 1; i < groups.size(); ++i) if (slots[i] > slots[biggest]) biggest = i;
+                const int trim = (int)((extra_bytes + groups[biggest].stride - 1) / groups[biggest].stride);
+                if (slots[biggest] - trim >= 2 * N_EXPERT) slots[biggest] -= trim;
+            }
+        }
         size_t used = 0;
         for (size_t i = 0; i < groups.size(); ++i) {
             Group & gr = groups[i];
-            gr.n_slots = std::max(N_USED + 1, (int) (budget * (visits[i] * gr.stride / wsum) / gr.stride));
+            gr.n_slots = slots[i];
             gr.gu_bank = buf_vm(gr.n_slots * gr.gu_bytes, true);
             gr.dn_bank = buf_vm(gr.n_slots * gr.dn_bytes, true);
             if (!gr.gu_bank || !gr.dn_bank) { err = "cannot allocate the expert cache"; return false; }
@@ -817,37 +849,33 @@ struct Engine::Impl {
     std::vector<int> cur_pins; int cur_group = -1;
     std::atomic<int> prefill_pf_cnt{0};
 
-    // prefill: async contiguous prefetch of all missing experts of physical layer ip while GPU runs previous layer + current attention
+    // prefill: async contiguous prefetch of missing experts for physical layer ip while GPU runs previous layer + current attention
     void prefetch_contig_async(int ip) {
         if (ip < 0 || ip >= N_PHYS) return;
-        ExpertSrc & e = L[ip].ex;
-        Group & gr = groups[e.group];
-        // Wait for any previous async prefill prefetch to finish before touching slot maps
         if (prefill_pf_cnt.load() > 0) {
             const double tw = now_s();
             io.wait(&prefill_pf_cnt);
             st.t_read += now_s() - tw;
         }
-        // Safe if different group from currently executing GPU layer, OR group has >= 3*N_EXPERT slots (core_pin + 2x128 ping-pong)
-        if (cur_group == e.group && gr.n_slots < 3 * N_EXPERT) return;
+        ExpertSrc & e = L[ip].ex;
+        Group & gr = groups[e.group];
+        // Safe if different group from currently executing GPU layer, OR group has >= 2*N_EXPERT slots (cur_pins <= 128, >= 128 free!)
+        if (cur_group == e.group && gr.n_slots < 2 * N_EXPERT) return;
+
         std::vector<char> pinned(gr.n_slots, 0);
         if (cur_group == e.group) for (int s2 : cur_pins) pinned[s2] = 1;
         std::vector<int> miss;
         miss.reserve(N_EXPERT);
         for (int ex = 0; ex < N_EXPERT; ++ex) {
             auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
-            if (it != gr.slot_of.end()) {
-                pinned[it->second] = 1;
-            } else {
-                miss.push_back(ex);
-            }
+            if (it != gr.slot_of.end()) pinned[it->second] = 1;
+            else miss.push_back(ex);
         }
         if (miss.empty()) return;
 
-        const bool loop_pin = gr.n_slots >= 3 * N_EXPERT;
-        const int scratch_sz = loop_pin ? 2 * N_EXPERT : N_EXPERT;
-        const int keep = loop_pin ? gr.n_slots - scratch_sz : (gr.n_slots >= 2 * N_EXPERT ? gr.n_slots - N_EXPERT : 0);
         const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
+        const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
+        const int keep = use_pin ? gr.n_slots - scratch_sz : 0;
         const bool is_core = (ip >= CORE_START && ip < CORE_END);
         int s = use_pin ? (is_core && gr.core_fill < keep ? gr.core_fill : keep + (gr.next_run % scratch_sz)) : gr.next_run;
 
@@ -899,8 +927,9 @@ struct Engine::Impl {
         flush();
         gr.next_run = use_pin ? (s % scratch_sz) : (s % gr.n_slots);
         if (!jobs.empty()) {
+            std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
             prefill_pf_cnt.fetch_add((int) jobs.size());
-            for (auto & j : jobs) io.submit(j, true);
+            io.submit_batch(jobs, true);
         }
     }
 
@@ -1003,6 +1032,7 @@ struct Engine::Impl {
         flush();
         gr.next_run = loop_pin ? (s % scratch_sz) : (s % gr.n_slots);
         for (int i = 0; i < n; ++i) gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slots[i]]);
+        std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
         const double t0 = now_s();
         if (!io.run_all(jobs)) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
         for (int i = 0; i < n; ++i) io.wait(&gr.pending[slots[i]]);
@@ -1041,6 +1071,7 @@ struct Engine::Impl {
     float cache_prior = getenv("INK_CACHE_PRIOR") ? (float) atof(getenv("INK_CACHE_PRIOR")) : 0.0f;
     float prob_tau = getenv("INK_PROB_TAU") ? (float) atof(getenv("INK_PROB_TAU")) : 0.0f;
     int   min_k    = getenv("INK_MIN_K")    ? atoi(getenv("INK_MIN_K")) : 4;
+    int   prefill_cap = getenv("INK_PREFILL_CAP") ? std::max(N_USED, std::min(N_EXPERT, atoi(getenv("INK_PREFILL_CAP")))) : N_EXPERT;
     bool fused_moe = !getenv("INK_FUSED_MOE") || atoi(getenv("INK_FUSED_MOE")) != 0;
     bool fused_dn = getenv("INK_FUSED_DN") && atoi(getenv("INK_FUSED_DN")) != 0;
     bool gpu_route = getenv("INK_GPU_ROUTE") && atoi(getenv("INK_GPU_ROUTE")) != 0;
@@ -1229,7 +1260,7 @@ struct Engine::Impl {
             if (T == 1) moe_gpu(l, il, ip);
             else        moe_gpu_batch(l, il, ip, T);
         } else {
-            if (T >= 64 && seq_prefill && !dump) prefetch_contig_async(ip);
+            if (T >= 64 && seq_prefill && !dump && prefill_cap >= N_EXPERT) prefetch_contig_async(ip);
             end_wait();
             if (dump) dumpbuf("ffn_inp" + sfx, b_ffn_inp, row);
             moe(l, il, T);
@@ -1486,15 +1517,38 @@ struct Engine::Impl {
         Group & gr = groups[e.group];
         const int ip = (int) (&l - L.data());
         const float * bias = l.probs_b.ok() ? (const float *) ((uint8_t *) res.contents + l.probs_b.off) : nullptr;
-        // per token: top-8 experts and their weights
+        // per token: top-8 experts and their weights (with optional layer-level popularity cap for fast prefill)
         std::vector<int> top(T * N_USED);
         std::vector<float> wts(T * N_USED);
+        std::vector<char> allowed;
+        if (T > 1 && prefill_cap < N_EXPERT) {
+            float pop[N_EXPERT] = {};
+            for (int x = 0; x < N_EXPERT; ++x) {
+                auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
+                if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) pop[x] += 1000.0f; // reuse resident experts across loop passes!
+            }
+            for (int t = 0; t < T; ++t) {
+                const float * lg = (const float *) b_router.contents + (size_t) t * N_EXPERT;
+                float prob[N_EXPERT], sel[N_EXPERT]; int order[N_EXPERT];
+                for (int x = 0; x < N_EXPERT; ++x) {
+                    prob[x] = 1.0f / (1.0f + expf(-lg[x]));
+                    sel[x] = prob[x] + (bias ? bias[x] : 0.0f);
+                    order[x] = x;
+                }
+                std::partial_sort(order, order + topk, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
+                for (int k = 0; k < topk; ++k) pop[order[k]] += prob[order[k]];
+            }
+            int eord[N_EXPERT]; for (int x = 0; x < N_EXPERT; ++x) eord[x] = x;
+            std::partial_sort(eord, eord + prefill_cap, eord + N_EXPERT, [&](int a, int b) { return pop[a] > pop[b]; });
+            allowed.assign(N_EXPERT, 0);
+            for (int i = 0; i < prefill_cap; ++i) allowed[eord[i]] = 1;
+        }
         for (int t = 0; t < T; ++t) {
             const float * lg = (const float *) b_router.contents + (size_t) t * N_EXPERT;
             float prob[N_EXPERT], sel[N_EXPERT]; int order[N_EXPERT];
             for (int x = 0; x < N_EXPERT; ++x) {
                 prob[x] = 1.0f / (1.0f + expf(-lg[x]));
-                sel[x] = prob[x] + (bias ? bias[x] : 0.0f);
+                sel[x] = (!allowed.empty() && !allowed[x]) ? -1e30f : (prob[x] + (bias ? bias[x] : 0.0f));
                 if (T == 1 && cache_prior > 0.0f) {
                     auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
                     if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) sel[x] += cache_prior;
@@ -1502,11 +1556,20 @@ struct Engine::Impl {
                 order[x] = x;
             }
             std::partial_sort(order, order + N_USED, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
+            int tk = topk;
+            if (T > 1 && prob_tau > 0.0f) {
+                float psum = 0;
+                for (int k = 0; k < topk; ++k) psum += prob[order[k]];
+                const float thresh = prob_tau * psum;
+                int kept = 0;
+                for (int k = 0; k < topk; ++k) if (k < min_k || prob[order[k]] >= thresh) order[kept++] = order[k];
+                tk = kept;
+            }
             float ws = 0;
-            for (int k = 0; k < topk; ++k) ws += prob[order[k]];
+            for (int k = 0; k < tk; ++k) ws += prob[order[k]];
             for (int k = 0; k < N_USED; ++k) {
-                top[t * N_USED + k] = order[k];
-                wts[t * N_USED + k] = k < topk ? prob[order[k]] / (ws + 1e-20f) * w_scale * e.dn_scale[order[k]] : 0.0f;
+                top[t * N_USED + k] = k < tk ? order[k] : -1;
+                wts[t * N_USED + k] = k < tk ? prob[order[k]] / (ws + 1e-20f) * w_scale * e.dn_scale[order[k]] : 0.0f;
             }
         }
         if (dump) {
@@ -1575,7 +1638,10 @@ struct Engine::Impl {
         } else {
             // group rows by expert: row r = one (token, expert) pair; rows of an expert are contiguous
             std::vector<std::vector<int>> by(N_EXPERT);
-            for (int i = 0; i < T * N_USED; ++i) by[top[i]].push_back(i);
+            for (int i = 0; i < T * N_USED; ++i) {
+                if (top[i] >= 0) by[top[i]].push_back(i);
+                else { rows[i] = 0; wt[i] = 0.0f; }
+            }
             std::vector<int> uniq, start(N_EXPERT + 1, 0);
             int32_t * src = (int32_t *) b_src.contents;
             int r = 0;
