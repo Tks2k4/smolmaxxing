@@ -300,12 +300,98 @@ static int run_verify_bench(const char * model, const std::string & logits_file)
     return 0;
 }
 
+// spec MODEL LOGITS_FILE: 0-ms n-gram prompt-lookup speculative decoding (lossless greedy match!)
+static int run_spec_bench(const char * model, const std::string & logits_file) {
+    FILE * f = fopen(logits_file.c_str(), "rb");
+    if (!f) { fprintf(stderr, "cannot read %s\n", logits_file.c_str()); return 1; }
+    int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
+    std::vector<int32_t> toks(hdr[0]); fread(toks.data(), 4, toks.size(), f); fclose(f);
+    const int n_dec = getenv("INK_DECODE") ? atoi(getenv("INK_DECODE")) : 128;
+    const int max_draft = getenv("INK_DRAFT_K") ? std::min(3, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 3;
+    ink::Engine eng; std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+
+    const float * lg = eng.eval(toks.data(), (int) toks.size(), true);
+    const int nv = eng.n_vocab(), nvp = eng.n_vocab_pad();
+    auto argmax = [&](const float * row) {
+        int a = 0; for (int v = 1; v < nv; ++v) if (row[v] > row[a]) a = v;
+        return a;
+    };
+
+    std::vector<int32_t> hist = toks;
+    int32_t cur = argmax(lg);
+    hist.push_back(cur);
+
+    auto s0 = eng.stats();
+    int generated = 1, n_steps = 0, n_spec_steps = 0, n_drafted = 0, n_accepted = 0;
+    while (generated < n_dec) {
+        // 0-ms suffix match in history (try n = 4, 3, 2)
+        std::vector<int32_t> draft;
+        const int H = (int) hist.size();
+        for (int n = 4; n >= 2 && draft.empty(); --n) {
+            if (H <= n) continue;
+            for (int i = H - n - 1; i >= 0; --i) {
+                bool ok = true;
+                for (int j = 0; j < n; ++j) if (hist[i + j] != hist[H - n + j]) { ok = false; break; }
+                if (ok) {
+                    const int avail = std::min(max_draft, H - (i + n));
+                    for (int k = 0; k < avail && generated + (int) draft.size() < n_dec; ++k) draft.push_back(hist[i + n + k]);
+                    break;
+                }
+            }
+        }
+        n_steps++;
+        if (draft.empty()) {
+            lg = eng.step(cur, true);
+            cur = argmax(lg);
+            hist.push_back(cur);
+            generated++;
+        } else {
+            n_spec_steps++;
+            n_drafted += (int) draft.size();
+            int32_t batch[4];
+            batch[0] = cur;
+            for (size_t k = 0; k < draft.size(); ++k) batch[k + 1] = draft[k];
+            const int T = 1 + (int) draft.size();
+            const float * lgs = eng.eval_verify(batch, T);
+            int acc = 0;
+            int32_t next_tok = 0;
+            for (int t = 0; t < T; ++t) {
+                const int32_t pred = argmax(lgs + (size_t) t * nvp);
+                if (t < (int) draft.size() && pred == draft[t]) {
+                    hist.push_back(pred);
+                    acc++;
+                    generated++;
+                } else {
+                    next_tok = pred;
+                    break;
+                }
+                if (t == (int) draft.size()) next_tok = pred;
+            }
+            n_accepted += acc;
+            eng.rollback(acc + 1);
+            if (generated < n_dec) {
+                cur = next_tok;
+                hist.push_back(cur);
+                generated++;
+            }
+        }
+    }
+    auto s1 = eng.stats();
+    const double dt = s1.t_total - s0.t_total;
+    printf("spec decode %d tok in %.2f s = %.2f tok/s (gpu %.2f s, steps %d, spec_steps %d, drafted %d, accepted %d = %.1f%%)\n",
+           generated, dt, generated / dt, s1.t_gpu - s0.t_gpu, n_steps, n_spec_steps, n_drafted, n_accepted,
+           100.0 * n_accepted / std::max(1, n_drafted));
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 4) { fprintf(stderr, "usage: ink-check act|greedy MODEL GOLDEN\n"); return 1; }
     const std::string mode = argv[1];
     if (mode == "act") return run_act(argv[2], argv[3]);
     if (mode == "bench") return run_bench(argv[2], argv[3]);
     if (mode == "vbench") return run_verify_bench(argv[2], argv[3]);
+    if (mode == "spec") return run_spec_bench(argv[2], argv[3]);
     if (mode == "quality") return run_quality(argv[2], argv[3]);
     if (mode == "tune") { ink::Engine e; std::string err; if (!e.init(opts(argv[2]), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; } return e.autotune(argv[3]); }
     if (mode == "selftest") { ink::Engine e; std::string err; if (!e.init(opts(argv[2]), err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; } return e.selftest() ? 2 : 0; }

@@ -63,6 +63,7 @@ struct Group {
     int n_slots = 0;
     id<MTLBuffer> gu_bank = nil, dn_bank = nil;  // slot s: gu_bank + s*gu_bytes, dn_bank + s*dn_bytes
     int next_run = 0;                            // where the next contiguous prefill run starts
+    int core_fill = 0;                           // prefill: pinned core slots [0..core_fill) survive cyclic passes
     std::unique_ptr<std::atomic<int>[]> pending; // per slot: reads in flight
     std::list<int> lru;
     std::vector<std::list<int>::iterator> pos;
@@ -261,6 +262,8 @@ struct Engine::Impl {
             case GGML_TYPE_Q8_0:   return {4, 2, 32 * 4 * 2, true, ""};
             case GGML_TYPE_Q4_0:   return {2, 4, 0, false, ""};
             case GGML_TYPE_Q2_0:   return {2, 8, 0, false, ""};
+            case GGML_TYPE_Q2_K:   return {2, 4, 0, false, ""};
+            case GGML_TYPE_Q3_K:   return {2, 2, 0, false, ""};
             case GGML_TYPE_NVFP4:  return {2, 2, 0, false, ""};
             case GGML_TYPE_Q4_K:   return {2, 2, 0, false, ""};
             case GGML_TYPE_Q5_K:   return {2, 1, 0, false, ""};
@@ -502,6 +505,8 @@ struct Engine::Impl {
         const bool attn_q4  = getenv("INK_ATTN_Q4")  && atoi(getenv("INK_ATTN_Q4"))  != 0;
         const bool attn_q4k = getenv("INK_ATTN_Q4K") && atoi(getenv("INK_ATTN_Q4K")) != 0;
         const bool lm_q4    = getenv("INK_LM_Q4")    && atoi(getenv("INK_LM_Q4"))    != 0;
+        const bool lm_q3    = getenv("INK_LM_Q3")    && atoi(getenv("INK_LM_Q3"))    != 0;
+        const bool lm_q2    = getenv("INK_LM_Q2")    && atoi(getenv("INK_LM_Q2"))    != 0;
         const ggml_type attn_target = attn_q4k ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0;
         struct Pending { uint64_t off; size_t dst; ggml_type src_t; ggml_type dst_t; size_t src_bytes; int64_t nrows, ncols; int conv; }; // conv: 0=copy, 1=f32->f16, 2=any->dst_t
         std::vector<Pending> pend;
@@ -533,6 +538,7 @@ struct Engine::Impl {
                                        name.find("attn_v.weight") != std::string::npos || name.find("attn_output.weight") != std::string::npos ||
                                        name.find("attn_gate.weight") != std::string::npos || name.find("attn_rel.weight") != std::string::npos);
             const bool is_ctrl = (name.find("_ctrl_") != std::string::npos && t->type == GGML_TYPE_F32);
+            const bool is_router = (name.find("ffn_gate_inp.weight") != std::string::npos && t->type == GGML_TYPE_F32 && !pg_study && pf_K == 0);
             const bool is_lm   = (name == "output.weight");
             int conv = 0;
             ggml_type dst_t = t->type;
@@ -541,9 +547,10 @@ struct Engine::Impl {
                 conv = 2; w.type = attn_target; dst_t = attn_target;
             } else if ((attn_q4 || attn_q4k) && is_ctrl && (t->ne[0] % 32 == 0)) {
                 conv = 2; w.type = GGML_TYPE_Q4_0; dst_t = GGML_TYPE_Q4_0;
-            } else if (lm_q4 && is_lm) {
-                conv = 2; w.type = GGML_TYPE_Q4_0; dst_t = GGML_TYPE_Q4_0;
-            } else if (is_ctrl) {
+            } else if ((lm_q4 || lm_q3 || lm_q2) && is_lm) {
+                const ggml_type lm_t = lm_q2 ? GGML_TYPE_Q2_K : (lm_q3 ? GGML_TYPE_Q3_K : GGML_TYPE_Q4_0);
+                conv = 2; w.type = lm_t; dst_t = lm_t;
+            } else if (is_ctrl || is_router) {
                 conv = 1; w.type = GGML_TYPE_F16; dst_t = GGML_TYPE_F16;
             } else if (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) {
                 w.type = GGML_TYPE_F32; dst_t = GGML_TYPE_F32;
@@ -746,7 +753,7 @@ struct Engine::Impl {
         return true;
     }
 
-    void reset() { n_past = 0; memset(hist.contents, 0, hist.length); }
+    void reset() { n_past = 0; memset(hist.contents, 0, hist.length); for (auto & gr : groups) gr.core_fill = 0; }
 
     // ---------------------------------------------------------- expert cache
     // picks a slot to (re)fill: least recently used, not pinned, no read in flight
@@ -808,6 +815,94 @@ struct Engine::Impl {
         }
     }
     std::vector<int> cur_pins; int cur_group = -1;
+    std::atomic<int> prefill_pf_cnt{0};
+
+    // prefill: async contiguous prefetch of all missing experts of physical layer ip while GPU runs previous layer + current attention
+    void prefetch_contig_async(int ip) {
+        if (ip < 0 || ip >= N_PHYS) return;
+        ExpertSrc & e = L[ip].ex;
+        Group & gr = groups[e.group];
+        // Wait for any previous async prefill prefetch to finish before touching slot maps
+        if (prefill_pf_cnt.load() > 0) {
+            const double tw = now_s();
+            io.wait(&prefill_pf_cnt);
+            st.t_read += now_s() - tw;
+        }
+        // Safe if different group from currently executing GPU layer, OR group has >= 3*N_EXPERT slots (core_pin + 2x128 ping-pong)
+        if (cur_group == e.group && gr.n_slots < 3 * N_EXPERT) return;
+        std::vector<char> pinned(gr.n_slots, 0);
+        if (cur_group == e.group) for (int s2 : cur_pins) pinned[s2] = 1;
+        std::vector<int> miss;
+        miss.reserve(N_EXPERT);
+        for (int ex = 0; ex < N_EXPERT; ++ex) {
+            auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
+            if (it != gr.slot_of.end()) {
+                pinned[it->second] = 1;
+            } else {
+                miss.push_back(ex);
+            }
+        }
+        if (miss.empty()) return;
+
+        const bool loop_pin = gr.n_slots >= 3 * N_EXPERT;
+        const int scratch_sz = loop_pin ? 2 * N_EXPERT : N_EXPERT;
+        const int keep = loop_pin ? gr.n_slots - scratch_sz : (gr.n_slots >= 2 * N_EXPERT ? gr.n_slots - N_EXPERT : 0);
+        const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
+        const bool is_core = (ip >= CORE_START && ip < CORE_END);
+        int s = use_pin ? (is_core && gr.core_fill < keep ? gr.core_fill : keep + (gr.next_run % scratch_sz)) : gr.next_run;
+
+        std::vector<IOPool::Job> jobs;
+        const size_t piece = getenv("INK_PIECE_KB") ? (size_t) atoi(getenv("INK_PIECE_KB")) << 10 : 1u << 20;
+        auto add = [&](uint64_t off, size_t len, uint8_t * dst) {
+            for (size_t d = 0; d < len; d += piece) jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d, &prefill_pf_cnt});
+        };
+        int prev_ex = -1, prev_s = -1, run_ex = -1, run_s = -1, run_n = 0;
+        auto flush = [&]() {
+            if (run_n == 0) return;
+            add(e.gu_off + (uint64_t) run_ex * e.gu_bytes, run_n * e.gu_bytes, (uint8_t *) gr.gu_bank.contents + (size_t) run_s * gr.gu_bytes);
+            add(e.dn_off + (uint64_t) run_ex * e.dn_bytes, run_n * e.dn_bytes, (uint8_t *) gr.dn_bank.contents + (size_t) run_s * gr.dn_bytes);
+            run_n = 0;
+        };
+        for (int ex : miss) {
+            int slot = -1;
+            if (use_pin) {
+                if (is_core && gr.core_fill < keep) {
+                    while (gr.core_fill < keep && pinned[gr.core_fill]) ++gr.core_fill;
+                    if (gr.core_fill < keep) slot = gr.core_fill++;
+                }
+                if (slot < 0) {
+                    int tries = 0;
+                    while (pinned[keep + (s % scratch_sz)] && tries < scratch_sz) { ++s; ++tries; }
+                    if (tries >= scratch_sz) break;
+                    slot = keep + (s % scratch_sz);
+                    ++s;
+                }
+            } else {
+                int tries = 0;
+                while (pinned[s % gr.n_slots] && tries < gr.n_slots) { ++s; ++tries; }
+                if (tries >= gr.n_slots) break;
+                slot = s % gr.n_slots;
+                ++s;
+            }
+            if (gr.pending[slot].load() > 0) io.wait(&gr.pending[slot]);
+            const int64_t key = (int64_t) ip * N_EXPERT + ex;
+            if (gr.key_of[slot] >= 0) gr.slot_of.erase(gr.key_of[slot]);
+            gr.key_of[slot] = key; gr.slot_of[key] = slot;
+            pinned[slot] = 1;
+            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slot]);
+            st.misses++; st.bytes_read += gr.stride;
+            const bool cont = run_n > 0 && ex == prev_ex + 1 && slot == prev_s + 1;
+            if (!cont) { flush(); run_ex = ex; run_s = slot; }
+            run_n++;
+            prev_ex = ex; prev_s = slot;
+        }
+        flush();
+        gr.next_run = use_pin ? (s % scratch_sz) : (s % gr.n_slots);
+        if (!jobs.empty()) {
+            prefill_pf_cnt.fetch_add((int) jobs.size());
+            for (auto & j : jobs) io.submit(j, true);
+        }
+    }
 
     // prefill: async layer-ahead prefetch of all missing experts for physical layer np while GPU runs previous layer's mm()
     void prefetch_layer_prefill(int np) {
@@ -837,6 +932,11 @@ struct Engine::Impl {
     // prefill: experts ex[0..n) (ascending). Cached experts stay where they are; misses go to consecutive free slots
     // from a rotating pointer, so runs of consecutive missing ids become big sequential reads.
     void fetch_contig(int il, const int * ex, int n, int32_t * slots) {
+        if (prefill_pf_cnt.load() > 0) {
+            const double tw = now_s();
+            io.wait(&prefill_pf_cnt);
+            st.t_read += now_s() - tw;
+        }
         ExpertSrc & e = L[il].ex;
         Group & gr = groups[e.group];
         std::vector<char> pinned(gr.n_slots, 0);
@@ -853,7 +953,13 @@ struct Engine::Impl {
         auto add = [&](uint64_t off, size_t len, uint8_t * dst) {
             for (size_t d = 0; d < len; d += piece) jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d});
         };
-        int s = gr.next_run, prev_i = -1, prev_s = -1, run_i = -1, run_s = -1, run_n = 0;
+        // Loop-aware prefill placement: match prefetch_contig_async's keep + scratch_sz split
+        const bool loop_pin = gr.n_slots >= 2 * N_EXPERT;
+        const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
+        const int keep = loop_pin ? gr.n_slots - scratch_sz : 0;
+        const bool is_core = (il >= CORE_START && il < CORE_END);
+        int s = loop_pin ? (is_core && gr.core_fill < keep ? gr.core_fill : keep + (gr.next_run % scratch_sz)) : gr.next_run;
+        int prev_i = -1, prev_s = -1, run_i = -1, run_s = -1, run_n = 0;
         auto flush = [&]() {
             if (run_n == 0) return;
             add(e.gu_off + (uint64_t) ex[run_i] * e.gu_bytes, run_n * e.gu_bytes, (uint8_t *) gr.gu_bank.contents + (size_t) run_s * gr.gu_bytes);
@@ -861,9 +967,27 @@ struct Engine::Impl {
             run_n = 0;
         };
         for (int i : miss) {
-            while (pinned[s % gr.n_slots]) ++s;
-            const int slot = s % gr.n_slots;
-            ++s;
+            int slot;
+            if (loop_pin) {
+                if (is_core && gr.core_fill < keep) {
+                    while (gr.core_fill < keep && pinned[gr.core_fill]) ++gr.core_fill;
+                    if (gr.core_fill < keep) {
+                        slot = gr.core_fill++;
+                    } else {
+                        while (pinned[keep + (s % scratch_sz)]) ++s;
+                        slot = keep + (s % scratch_sz);
+                        ++s;
+                    }
+                } else {
+                    while (pinned[keep + (s % scratch_sz)]) ++s;
+                    slot = keep + (s % scratch_sz);
+                    ++s;
+                }
+            } else {
+                while (pinned[s % gr.n_slots]) ++s;
+                slot = s % gr.n_slots;
+                ++s;
+            }
             if (gr.pending[slot].load() > 0) io.wait(&gr.pending[slot]);
             const int64_t key = (int64_t) il * N_EXPERT + ex[i];
             if (gr.key_of[slot] >= 0) gr.slot_of.erase(gr.key_of[slot]);
@@ -877,7 +1001,7 @@ struct Engine::Impl {
             prev_i = i; prev_s = slot;
         }
         flush();
-        gr.next_run = s % gr.n_slots;
+        gr.next_run = loop_pin ? (s % scratch_sz) : (s % gr.n_slots);
         for (int i = 0; i < n; ++i) gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slots[i]]);
         const double t0 = now_s();
         if (!io.run_all(jobs)) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
@@ -1064,7 +1188,7 @@ struct Engine::Impl {
             [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
             [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
             [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         bar();
         tag("attn_out");
@@ -1105,6 +1229,7 @@ struct Engine::Impl {
             if (T == 1) moe_gpu(l, il, ip);
             else        moe_gpu_batch(l, il, ip, T);
         } else {
+            if (T >= 64 && seq_prefill && !dump) prefetch_contig_async(ip);
             end_wait();
             if (dump) dumpbuf("ffn_inp" + sfx, b_ffn_inp, row);
             moe(l, il, T);
@@ -1195,7 +1320,7 @@ struct Engine::Impl {
         [e setBuffer:b_h offset:0 atIndex:5];
         if (gr.gu_type == GGML_TYPE_IQ2_XXS) {
             [e setThreadgroupMemoryLength:pad16(256 * 8 + 128) atIndex:0];
-            [e dispatchThreadgroups:MTLSizeMake((N_FF + 15) / 16, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            [e dispatchThreadgroups:MTLSizeMake((N_FF + 3) / 4, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
         } else if (gr.gu_type == GGML_TYPE_IQ2_XS) {
             [e setThreadgroupMemoryLength:pad16(512 * 8 + 128) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake((N_FF + 15) / 16, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -1279,7 +1404,7 @@ struct Engine::Impl {
         const size_t c_off = (size_t) il * 4;
         const size_t t_off = (size_t) il * 8 * N_USED * 4;
         {
-            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale; } a = {ip, topk, N_USED, T, cache_prior, w_scale};
+            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, T, cache_prior, w_scale, prob_tau, min_k};
             [enc setComputePipelineState:pipe("ink_gpu_route_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_router offset:0 atIndex:1];
@@ -1312,7 +1437,7 @@ struct Engine::Impl {
             [enc setBuffer:b_u_mask offset:u_off atIndex:5];
             [enc setBuffer:b_u_count offset:c_off atIndex:6];
             [enc setBuffer:b_h offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((N_FF + 3) / 4, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
         }
         bar();
         {
@@ -1327,7 +1452,8 @@ struct Engine::Impl {
             [enc setBuffer:b_u_mask offset:u_off atIndex:4];
             [enc setBuffer:b_u_count offset:c_off atIndex:5];
             [enc setBuffer:b_y offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 3) / 4, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            if (is_q2) [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 7) / 8, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            else       [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 3) / 4, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         bar();
         {

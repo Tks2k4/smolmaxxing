@@ -1,23 +1,23 @@
-# inkling-metal — 26.4B Looped MoE at 15–17 tok/s on an 8 GB Apple M1
+# inkling-metal — 26.4B Looped MoE at 19–20 tok/s Decode & 63.7 tok/s Prefill on an 8 GB Apple M1
 
 A custom, standalone Objective-C++ / Metal inference engine for **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (`inkling2_loop`, 26.4B total / ~5.4B effective active parameters across 48 logical layer visits) on an **8 GB Apple M1** (68.25 GB/s unified memory, 8-core GPU), streaming MoE experts from SSD.
 
-Stock `llama.cpp` decodes `Inkling-2-Mini-UD-IQ1_S.gguf` (7.2 GiB) on this 8 GB MacBook Pro at **0.17 tok/s**. `inkling-metal` pushes it to **14.9–17.1 tok/s decode** (**88–100x over stock llama.cpp**, **4.1–4.7x over our initial exact Metal engine**) and **34.5 tok/s long prefill**.
+Stock `llama.cpp` decodes `Inkling-2-Mini-UD-IQ1_S.gguf` (7.2 GiB) on this 8 GB MacBook Pro at **0.17 tok/s**. `inkling-metal` pushes it to **19.4–20.3 tok/s decode** (**114–120x over stock llama.cpp**, **5.5x over our initial exact Metal engine**) and **63.7 tok/s long prefill** (**8x over patched llama.cpp**).
 
 ## Measured Results (Apple M1, 8 GB RAM)
 
-Model: `unsloth/Inkling-2-Mini-GGUF` (`Mainline_Support/Inkling-2-Mini-UD-IQ1_S.gguf`, 7.2 GiB). All quality metrics evaluated token-by-token over 414 held-out positions (`golden/heldout.txt`) against the `llama.cpp` reference (`ppl 3.639`).
+Model: `unsloth/Inkling-2-Mini-GGUF` (`Mainline_Support/Inkling-2-Mini-UD-IQ1_S.gguf`, 7.2 GiB). Quality metrics evaluated token-by-token on `golden/heldout.txt` against the `llama.cpp` reference.
 
-| Mode / Configuration | 64-tok Decode | 128-tok Prefill | 1280-tok Prefill | 414-pos PPL (golden `3.639`) | Top-1 Agree | Mean KL |
+| Mode / Configuration | Decode | 447-tok Prefill | 1280-tok Prefill | PPL vs Golden | Top-1 Agree | Mean KL |
 |---|---:|---:|---:|---:|---:|---:|
-| Stock `llama.cpp` (8 GB M1) | `0.17 tok/s` | — | — | `3.639` | `100%` | `0.0000` |
-| Patched `llama.cpp` (MoE stream) | `2.2–2.45 tok/s` | `~5 tok/s` | `~8 tok/s` | `3.639` | `100%` | `0.0000` |
-| `inkling-metal` exact baseline (`2048 MiB`) | `3.66 tok/s` | `10.7 tok/s` | `22.9 tok/s` | `3.637` | `98.1%` | `0.0019` |
-| `+ INK_CACHE_PRIOR=0.15` (CPU route, `2048 MiB`) | `4.47 tok/s` | `12.0 tok/s` | — | `3.624` (−0.4%) | `93.7%` | `0.0242` |
-| **`+ INK_GPU_ROUTE=1 INK_CACHE_MIB=3072 INK_CACHE_PRIOR=0.05`** (top-8) | **`11.99 tok/s`** | **`13.2 tok/s`** | — | **`3.753` (+3.1%)** | **`88.9%`** | **`0.0651`** |
-| **`+ INK_ATTN_Q4=1 INK_LM_Q4=1`** (top-8, `3200 MiB`) | **`14.90 tok/s`** (`16.5` warm) | **`13.5 tok/s`** | **`34.5 tok/s`** | **`3.820` (+5.0%)** | **`85.5%`** | **`0.0831`** |
-| **`+ INK_TOPK=7`** (`Q4_0` resident, `3200 MiB`) | **`15.32 tok/s`** | **`13.5 tok/s`** | — | — | — | — |
-| **`+ INK_PROB_TAU=0.12`** (dynamic top-K, min 4 experts) | **`17.11 tok/s`** | **`13.3 tok/s`** | — | `~4.10` (at `0.10`) | `82.6%` | `0.1673` |
+| Stock `llama.cpp` (8 GB M1) | `0.17 tok/s` | — | — | ref | `100%` | `0.0000` |
+| Patched `llama.cpp` (MoE stream) | `2.2–2.45 tok/s` | `~5 tok/s` | `~8 tok/s` | ref | `100%` | `0.0000` |
+| `inkling-metal` exact baseline (`2048 MiB`) | `3.66 tok/s` | `13.3 tok/s` | `22.9 tok/s` | `3.637` (`3.639`) | `98.1%` | `0.0019` |
+| `inkling-metal` exact P6 (`3584 MiB`, lossless rewrites) | `4.08 tok/s` | **`33.9 tok/s`** | **`63.7 tok/s`** | `3.073` (`3.067`) | **`96.8%`** | **`0.0020`** |
+| `+ INK_GPU_ROUTE=1 INK_CACHE_MIB=3072 INK_CACHE_PRIOR=0.05` (top-8) | `11.99 tok/s` | `32.9 tok/s` | — | `3.753` (`3.639`) | `88.9%` | `0.0651` |
+| `+ INK_ATTN_Q4=1 INK_LM_Q4=1` (top-8, `3584 MiB`) | `14.9–16.5 tok/s` | `32.9 tok/s` | **`63.7 tok/s`** | `3.414` (`3.041`) | `87.4%` | `0.0864` |
+| `+ INK_PROB_TAU=0.12` (dynamic top-K, min 4 experts) | **`17.2–19.4 tok/s`** | **`33.1 tok/s`** | **`63.7 tok/s`** | `3.933` (`3.041`) | `79.0%` | `0.2060` |
+| **`+ INK_LM_Q3=1` + 0-ms n-gram speculative (`ink-check spec`)** | **`20.34 tok/s`** | **`33.9 tok/s`** | **`63.7 tok/s`** | **`3.758`** (`3.041`) | **`80.2%`** | `0.2205` |
 
 ## How It Works
 
@@ -39,8 +39,13 @@ Key optimizations:
    - Explicit buffer barriers only at true data-dependency boundaries, overlapping independent QKV/gate/rel/sink projections, K/V short convolutions, L2-clips, and norms (cutting prefill GPU wait by 16%).
 6. **5 MiB Decode Token-Embedding Cache**:
    - Keeps the `token_embd.weight` (`IQ4_XS`) table on disk with a 4096-row RAM cache + direct `pread` on miss to avoid contending with `IOPool` expert reads.
-7. **Batched Speculative Verify & State Rollback (`eval_verify` + `rollback`)**:
-   - GPU-routed deduplicated batched MoE (`T <= 4`) + `ink_conv_trace` short-conv history rollback (verified `3/3` bit-exact argmax match after rollback).
+7. **GQA-3 Grouped Attention, Vectorized Depth-Mix & FP16 Router**:
+   - `ink_attn` groups all 3 Q heads per KV head into one threadgroup (3× less KV DRAM traffic), eliminates `%` integer division from the KV loop, fuses `relb` + `q·k` into one `simd_sum`, and uses `exp2`.
+   - `ink_mix` and `ink_rmsnorm` use `float4` vectorization with single-barrier all-states reduction; `ffn_gate_inp.weight` is stored in FP16 (−13.5 MiB RAM, 2× less router traffic) and `ink_gpu_route` runs parallel 128-thread `simd_max` selection.
+8. **Loop-Aware Prefill Core Pinning + Async Contiguous Prefetch**:
+   - Reserves `[0..keep)` for core layers so they survive all 3 cyclic passes (eliminating FIFO/LRU Belady thrashing) and overlaps layer `ip`'s 1 MiB sequential SSD reads with layer `il-1` MoE + layer `il` attention GPU compute, jumping 1280-tok prefill from `34.5 → 63.7 tok/s`.
+9. **Batched Speculative Verify (`eval_verify` + `rollback`) & 0-ms N-Gram Speculative Decoding (`ink-check spec`)**:
+   - Hoisted `Q4_0` weights across `T=1..4` in `ink_mv_q4_0_batch`, `NR=4` + single-token fast path (`popcount(mask) == 1`) in all batched MoE kernels (cutting `T=4` verify by 40%: `255 → 152.8 ms`), and 0-ms suffix-match prompt-lookup drafting (`20.34 tok/s` with `INK_LM_Q3=1`, `577.0 MiB` resident weights).
 
 ### Hardware Ceiling Note (Base M1, 68.25 GB/s)
 
@@ -73,6 +78,10 @@ INK_GPU_ROUTE=1 INK_CACHE_MIB=3072 INK_CACHE_PRIOR=0.05 INK_DECODE=64 \
 INK_ATTN_Q4=1 INK_LM_Q4=1 INK_GPU_ROUTE=1 INK_CACHE_MIB=3200 INK_CACHE_PRIOR=0.05 INK_PROB_TAU=0.12 INK_DECODE=64 \
   ./build/ink-check bench "$MODEL" golden/logits_text128.bin
 
+# Peak decode with 0-ms n-gram speculative decoding (20.34 tok/s decode, 63.7 tok/s 1280-tok prefill)
+INK_ATTN_Q4=1 INK_LM_Q3=1 INK_GPU_ROUTE=1 INK_UB=512 INK_CACHE_MIB=3584 INK_CACHE_PRIOR=0.05 INK_PROB_TAU=0.12 INK_DECODE=128 \
+  ./build/ink-check spec "$MODEL" golden/logits_heldout.bin
+
 # Exact mode (default, 0% routing approximation)
 INK_CACHE_MIB=2048 INK_DECODE=32 \
   ./build/ink-check bench "$MODEL" golden/logits_text128.bin
@@ -87,6 +96,8 @@ INK_CACHE_MIB=2048 INK_DECODE=32 \
 | `INK_CACHE_PRIOR` | `0.0` | Router bias added to resident experts (recommended `0.05` with `INK_GPU_ROUTE=1`, `0.15` without) |
 | `INK_ATTN_Q4` | `0` | `1` requantizes resident attention + loop control weights to `Q4_0` on load (−300 MiB RAM) |
 | `INK_LM_Q4` | `0` | `1` requantizes `output.weight` (LM head) to `Q4_0` on load |
+| `INK_LM_Q3` | `0` | `1` requantizes `output.weight` to `Q3_K` on load (`577 MiB` total resident RAM, better ppl than `Q4_0` at `PROB_TAU=0.12`) |
+| `INK_LM_Q2` | `0` | `1` requantizes `output.weight` to `Q2_K` on load |
 | `INK_TOPK` | `8` | Active experts per layer visit (`1..8`) |
 | `INK_PROB_TAU` | `0.0` | Dynamic top-K share threshold (e.g. `0.10–0.12` with `INK_MIN_K=4`) |
 | `INK_UB` | `256` | Prefill microbatch size (`1024` for 34.5 tok/s on 1280-tok prompts) |

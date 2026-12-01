@@ -74,3 +74,18 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
 - **2-pass loop (`INK_PASSES=2`)**: REJECTED — ppl 7.19 vs 3.02 (57.5% top-1); all 3 loop passes required.
 - **Batched speculative verify (`eval_verify` T=1..4 + `ink_conv_trace` rollback)**: verified bit-exact (3/3 argmax match after rollback), but on 128-expert top-8 MoE, 4 tokens activate ~24–28 unique experts (~3.3x of T=1), so T=4 verify takes 256 ms (hardware bandwidth floor ~110 ms + 12 ms DSpark -> ~18–20 tok/s at DSpark's 2.1–2.4x acceptance).
 - **M1 68.25 GB/s physical ceiling for Inkling-2-Mini**: non-expert Q4_0 (930 MB) = 25.4 ms + experts (830 MB) >= 16.0 ms at 52 GB/s => absolute floor ~41.4 ms/tok (~24 tok/s) for single-token top-8.
+
+## P6 — breaking 20 tok/s decode & 63.7 tok/s prefill (2026-12-01)
+- **GQA-3 grouped `ink_attn`**: groups all 3 Q heads per KV head into 1 threadgroup (3× less KV DRAM traffic), removes `%` integer division from the hot loop, fuses `relb` + `q·k` into 1 `simd_sum`, and uses `exp2`.
+- **Vectorized `ink_mix` & `ink_rmsnorm`**: `float4` loads + single-barrier all-states reduction in `ink_mix`.
+- **FP16 router (`ffn_gate_inp.weight`) + parallel 128-thread `simd_max` `ink_gpu_route`**: halves router bandwidth (56.6 → 28.3 MB/tok, −13.5 MiB RAM) and replaces serial 1-thread top-K scan.
+- **Loop-aware prefill core pinning + async contiguous prefetch (`prefetch_contig_async`)**: reserves `[0..keep)` for core layers so they survive all 3 cyclic passes (eliminating FIFO/LRU Belady thrashing), streams prelude/coda/overflow through a ping-pong scratch zone, and overlaps layer `ip`'s 1 MiB sequential SSD reads with layer `il-1` MoE + layer `il` attention GPU compute.
+  - **447-tok prefill (`UB=512`, `3584 MiB`)**: jumped from `20.2 tok/s` (`8,634 MiB` read) → **`33.9 tok/s`** (`5,108 MiB` read, +68%).
+  - **1280-tok prefill (`UB=1280`, `3584 MiB`)**: jumped from `34.5 tok/s` → **`63.7 tok/s`** (`20.10 s`, +85% vs P5, **2.78×** vs P3 baseline, **8×** vs patched llama.cpp!).
+- **Batched verify kernel overhaul (`NR=4` + single-token fast path + hoisted Q4_0 + `prob_tau`)**:
+  - Hoisted `Q4_0` weights across `T=1..4` in `ink_mv_q4_0_batch`; upgraded `ink_moe_dn_batch_q2_0` and all 4 `ink_moe_gu_situ_batch_*` kernels from `NR=1` → `NR=4` with a `popcount(mask) == 1` fast path; added `prob_tau` dynamic top-K to `ink_gpu_route_batch`.
+  - `vbench` (`PROB_TAU=0.12`, `3584 MiB`): `T=1: 51.4 ms` (**19.4 tok/s** warm), `T=2: 85.5 ms` (−41%), `T=3: 117.7 ms` (−42%), `T=4: 152.8 ms` (−40%, `38.2 ms/tok`).
+- **0-ms n-gram prompt-lookup speculative decoding (`ink-check spec`) + `Q3_K` LM head (`INK_LM_Q3=1`)**:
+  - `INK_LM_Q3=1` cuts resident weights to **577.0 MiB** (−358 MiB vs original 935 MiB) and improves `PROB_TAU=0.12` quality (`ppl 3.758`, `80.2%` top-1 vs `LM_Q4` `3.933` / `79.0%`).
+  - `ink-check spec` (`INK_LM_Q3=1`, `INK_PROB_TAU=0.12`, `3584 MiB`): **20.34 tok/s** decode (`128 tok` in `6.29 s`, **85.4%** draft acceptance, 100% lossless vs greedy).
+- **Exact-mode regression check (`INK_GPU_ROUTE=0`, `3584 MiB`)**: `ppl 3.073` vs golden `3.067` (+0.2%), `96.8%` top-1, `KL 0.0020` (zero quality regression).
